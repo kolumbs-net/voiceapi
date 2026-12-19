@@ -1,0 +1,22 @@
+#!/bin/bash
+# Build a voiceapi release into the directory given, on the device itself.
+#
+# Uses only the toolchain the host declares in /etc/kolumbs/toolchain.env. The
+# release is the binary plus its start script. Build output stays in the
+# runner's home, so later builds are incremental.
+set -euo pipefail
+
+release=${1:?usage: deploy/build <release-dir>}
+src=$(cd "$(dirname "$0")/.." && pwd)
+manifest=${TOOLCHAIN_MANIFEST:-/etc/kolumbs/toolchain.env}
+
+set -a
+. "$manifest"
+set +a
+
+export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$HOME/.cache/voiceapi/target}
+"$CARGO" build --quiet --release --locked --manifest-path "$src/Cargo.toml"
+
+mkdir -p "$release"
+cp "$CARGO_TARGET_DIR/release/voiceapi" "$release/voiceapi"
+cp "$src/deploy/start" "$release/start"

@@ -1,0 +1,19 @@
+#!/bin/sh
+# Run voiceapi in its service slot. The slot provides VOICEAPI_PORT and
+# STATE_DIRECTORY; the deploy pipeline writes the public URL and the sign-in
+# server's address to the env file beside the releases.
+set -eu
+release=$(dirname "$(readlink -f "$0")")
+env_file=$release/../../env
+
+if [ -r "$env_file" ]; then
+    set -a
+    . "$env_file"
+    set +a
+fi
+
+# Listen on the LAN: the reverse proxy runs on another host, and the host's
+# firewall admits only it.
+export VOICEAPI_TCP_ADDR="0.0.0.0:${VOICEAPI_PORT:?VOICEAPI_PORT is not set}"
+export VOICEAPI_DB="${STATE_DIRECTORY:?STATE_DIRECTORY is not set}/voiceapi.db"
+exec "$release/voiceapi"
