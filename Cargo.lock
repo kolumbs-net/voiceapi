@@ -14,7 +14,7 @@ dependencies = [
 [[package]]
 name = "auth"
 version = "0.1.0"
-source = "git+https://github.com/kolumbs-net/auth?rev=3f4d72d#3f4d72d0f743536e362330806765fefa231e5f9e"
+source = "git+https://github.com/kolumbs-net/auth?rev=c80b7a2#c80b7a299498c734ea81eb45ef86031f0a7b4deb"
 dependencies = [
  "base64",
  "ring",
