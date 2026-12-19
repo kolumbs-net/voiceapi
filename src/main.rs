@@ -2,7 +2,7 @@
 //! exposes a small, curated SMS API. See docs/plan for the architecture.
 
 mod api;
-mod auth;
+mod access;
 mod http;
 mod mcp;
 mod serial;
@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use tungstenite::Message;
 
 use api::{ApiError, RequestBody};
-use auth::{Auth, Caller};
+use access::{Auth, Caller};
 use serial::fatal;
 use sms::ModemExecutor;
 use store::{ModemConfig, Store};
@@ -320,7 +320,7 @@ fn process_message(text: &str, peer: &str, ctx: &Ctx, caller: &Caller) -> Value 
         .ok();
 
     let result: Result<Value, ApiError> = match body {
-        _ if !auth::allowed(op_name, caller) => Err(match caller {
+        _ if !access::allowed(op_name, caller) => Err(match caller {
             Caller::Anonymous => ApiError::new("unauthorized", "sign in first"),
             Caller::User { .. } => ApiError::new("forbidden", "your role may not do this"),
         }),

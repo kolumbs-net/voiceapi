@@ -1,8 +1,8 @@
 //! Who may call what. voiceapi does not sign anyone in: it trusts access tokens
-//! from one sign-in server (OAuth 2.1, checked offline with `authcheck`), and
+//! from one sign-in server (OAuth 2.1, checked offline with `auth::check`), and
 //! the token's role decides which operations the caller may use.
 
-use authcheck::Verifier;
+use auth::check::{self, Verifier};
 use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -94,7 +94,7 @@ impl Auth {
         let Some(header) = authorization else {
             return Ok(Caller::Anonymous);
         };
-        let token = authcheck::bearer(header).ok_or("expected a Bearer token")?;
+        let token = check::bearer(header).ok_or("expected a Bearer token")?;
         let verifier = self
             .verifier
             .as_ref()
@@ -112,12 +112,12 @@ impl Auth {
 
     pub fn metadata(&self) -> Value {
         let issuer = self.issuer.as_deref().unwrap_or("");
-        serde_json::from_str(&authcheck::resource_metadata(&self.resource, issuer, "voiceapi"))
+        serde_json::from_str(&check::resource_metadata(&self.resource, issuer, "voiceapi"))
             .unwrap_or(Value::Null)
     }
 
     pub fn www_authenticate(&self, error: Option<&str>) -> String {
-        authcheck::www_authenticate(&self.metadata_url, error)
+        check::www_authenticate(&self.metadata_url, error)
     }
 }
 

@@ -12,9 +12,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "authcheck"
+name = "auth"
 version = "0.1.0"
-source = "git+https://github.com/kolumbs-net/auth?rev=0c4823d#0c4823df40eff96d493a0162ccedcd16a6f168b1"
+source = "git+https://github.com/kolumbs-net/auth?rev=cdb299c#cdb299c702af2fb60aa0251e9cd2bb9c77a8aa95"
 dependencies = [
  "base64",
  "ring",
@@ -1059,7 +1059,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "voiceapi"
 version = "0.1.0"
 dependencies = [
- "authcheck",
+ "auth",
  "chrono",
  "rusqlite",
  "serde",

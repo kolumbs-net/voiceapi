@@ -5,7 +5,7 @@
 
 use serde_json::{Value, json};
 
-use crate::auth::{Caller, allowed};
+use crate::access::{Caller, allowed};
 
 const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
 
@@ -202,7 +202,7 @@ pub fn handle(msg: &Value, caller: &Caller, dispatch: impl FnOnce(&str) -> Value
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::Role;
+    use crate::access::Role;
 
     fn reader() -> Caller {
         Caller::User { email: "r@example.com".into(), role: Role::Reader }
