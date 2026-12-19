@@ -10,4 +10,4 @@ serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
 serialport = { version = "4.9.0", default-features = false }
 tungstenite = "0.30.0"
-auth = { git = "https://github.com/kolumbs-net/auth", rev = "cdb299c", default-features = false, features = ["fetch"] }
+auth = { git = "https://github.com/kolumbs-net/auth", rev = "3f4d72d", default-features = false, features = ["fetch"] }
