@@ -14,6 +14,7 @@ dependencies = [
 [[package]]
 name = "authcheck"
 version = "0.1.0"
+source = "git+https://github.com/kolumbs-net/auth?rev=0c4823d#0c4823df40eff96d493a0162ccedcd16a6f168b1"
 dependencies = [
  "base64",
  "ring",
