@@ -74,32 +74,34 @@ where
     rx.recv_timeout(timeout).map_err(|_| ())
 }
 
-/// Send `command` (without terminator) and collect the full response up to the
-/// first final result code (`OK` / `ERROR` / `+CME ERROR` / `+CMS ERROR`) or
-/// until `timeout_ms` elapses. Returns the raw response string.
-pub fn send_at_command(port: &mut Port, command: &str, timeout_ms: u64) -> Result<String, String> {
-    let cmd = format!("{command}\r\n");
-    port.write_all(cmd.as_bytes()).map_err(|e| e.to_string())?;
+/// Whether a response ends in a final result code.
+fn is_final(response: &str) -> bool {
+    let trimmed = response.trim_end();
+    trimmed.ends_with("OK")
+        || trimmed.ends_with("ERROR")
+        || trimmed.contains("+CME ERROR")
+        || trimmed.contains("+CMS ERROR")
+}
 
+/// Read until `done` holds for everything read so far, or `timeout_ms` elapses.
+fn read_until(
+    port: &mut Port,
+    timeout_ms: u64,
+    what: &str,
+    done: impl Fn(&str) -> bool,
+) -> Result<String, String> {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let mut response = String::new();
     let mut buf = [0u8; 256];
-
     loop {
         if Instant::now() >= deadline {
-            return Err(format!("timeout waiting for response to command: {command}"));
+            return Err(format!("timeout waiting for {what}"));
         }
-
         match port.read(&mut buf) {
             Ok(n) if n > 0 => {
                 response.push_str(&String::from_utf8_lossy(&buf[..n]));
-                let trimmed = response.trim_end();
-                if trimmed.ends_with("OK")
-                    || trimmed.ends_with("ERROR")
-                    || trimmed.contains("+CME ERROR")
-                    || trimmed.contains("+CMS ERROR")
-                {
-                    break;
+                if done(&response) {
+                    return Ok(response);
                 }
             }
             // read() returned 0 bytes or timed out while waiting — sleep briefly
@@ -107,8 +109,42 @@ pub fn send_at_command(port: &mut Port, command: &str, timeout_ms: u64) -> Resul
             _ => thread::sleep(Duration::from_millis(50)),
         }
     }
+}
 
-    Ok(response)
+/// Send `command` (without terminator) and collect the full response up to the
+/// first final result code (`OK` / `ERROR` / `+CME ERROR` / `+CMS ERROR`) or
+/// until `timeout_ms` elapses. Returns the raw response string.
+pub fn send_at_command(port: &mut Port, command: &str, timeout_ms: u64) -> Result<String, String> {
+    let cmd = format!("{command}\r\n");
+    port.write_all(cmd.as_bytes()).map_err(|e| e.to_string())?;
+    read_until(port, timeout_ms, &format!("response to command: {command}"), is_final)
+}
+
+/// How long the modem may take to show the `> ` prompt after `AT+CMGS`.
+const PROMPT_TIMEOUT_MS: u64 = 5_000;
+/// How long the network may take to accept a submitted SMS.
+const SUBMIT_TIMEOUT_MS: u64 = 60_000;
+
+/// Submit one PDU-mode SMS: `AT+CMGS=<tpdu_len>`, wait for the prompt, send the
+/// PDU hex and Ctrl-Z, then wait for `+CMGS: <mr>` and the final result code.
+/// If no prompt comes, ESC cancels the command so the line is left clean.
+pub fn submit_pdu(port: &mut Port, tpdu_len: usize, hex: &str) -> Result<String, String> {
+    port.write_all(format!("AT+CMGS={tpdu_len}\r").as_bytes())
+        .map_err(|e| e.to_string())?;
+    let prompt = read_until(port, PROMPT_TIMEOUT_MS, "the > prompt", |r| {
+        r.contains('>') || is_final(r)
+    });
+    match prompt {
+        Ok(r) if r.contains('>') => {}
+        Ok(r) => return Ok(r), // an error code instead of the prompt
+        Err(e) => {
+            let _ = port.write_all(b"\x1b");
+            return Err(e);
+        }
+    }
+    port.write_all(hex.as_bytes()).map_err(|e| e.to_string())?;
+    port.write_all(b"\x1a").map_err(|e| e.to_string())?;
+    read_until(port, SUBMIT_TIMEOUT_MS, "the network to accept the SMS", is_final)
 }
 
 /// Bootstrap health-check: enable network time-zone sync and ensure the SIM is

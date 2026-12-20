@@ -147,6 +147,20 @@ impl Store {
         Ok(())
     }
 
+    /// SMS parts sent successfully in the last 24 hours, from the audit log.
+    pub fn sms_parts_sent_last_day(&self) -> Result<u32, String> {
+        self.conn
+            .query_row(
+                "SELECT COALESCE(SUM(json_extract(response_json, '$.sent.parts')), 0)
+                 FROM requests
+                 WHERE op = 'send_sms' AND ok = 1
+                   AND julianday(ts_received) >= julianday('now', '-1 day')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())
+    }
+
     /// Record an error not necessarily tied to a request (e.g. bring-up).
     pub fn record_error(
         &self,
@@ -188,5 +202,31 @@ impl Store {
             })
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_sms_parts_sent_in_the_last_day() {
+        let path = std::env::temp_dir().join(format!("voiceapi-test-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let s = Store::open(path.to_str().unwrap()).unwrap();
+        let now = chrono::Local::now();
+        let old = (now - chrono::Duration::hours(25)).to_rfc3339();
+        let log = |ts: &str, op: &str, ok: bool, resp: &str| {
+            let id = s.insert_request(ts, "t", None, op, "{}").unwrap();
+            s.finish_request(id, ts, ok, resp, None, 1).unwrap();
+        };
+        log(&now.to_rfc3339(), "send_sms", true, r#"{"ok":true,"sent":{"parts":2}}"#);
+        log(&now.to_rfc3339(), "send_sms", true, r#"{"ok":true,"sent":{"parts":1}}"#);
+        log(&now.to_rfc3339(), "send_sms", false, r#"{"ok":false}"#);
+        log(&old, "send_sms", true, r#"{"ok":true,"sent":{"parts":5}}"#);
+        log(&now.to_rfc3339(), "list_sms", true, r#"{"ok":true}"#);
+        assert_eq!(s.sms_parts_sent_last_day().unwrap(), 3);
+        drop(s);
+        let _ = std::fs::remove_file(&path);
     }
 }
