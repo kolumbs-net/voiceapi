@@ -2,6 +2,9 @@
 //! exposes a small, curated SMS API. See docs/plan for the architecture.
 
 mod api;
+mod access;
+mod http;
+mod mcp;
 mod serial;
 mod pdu;
 mod sms;
@@ -18,6 +21,7 @@ use serde_json::{json, Value};
 use tungstenite::Message;
 
 use api::{ApiError, RequestBody};
+use access::{Auth, Caller};
 use serial::fatal;
 use sms::ModemExecutor;
 use store::{ModemConfig, Store};
@@ -80,7 +84,9 @@ fn main() {
         bringing_up.clone(),
     );
 
-    // Occupancy gate: only one client may hold a connection at a time.
+    let auth = Arc::new(Auth::from_env());
+
+    // Occupancy gate: only one WebSocket client may hold a connection at a time.
     let busy = Arc::new(AtomicBool::new(false));
 
     for stream in listener.incoming() {
@@ -90,6 +96,7 @@ fn main() {
             status: status.clone(),
             exec: exec.clone(),
             bringing_up: bringing_up.clone(),
+            auth: auth.clone(),
         };
         let busy = busy.clone();
         thread::spawn(move || handle_connection(stream, ctx, busy));
@@ -103,6 +110,7 @@ struct Ctx {
     status: SharedStatus,
     exec: SharedExec,
     bringing_up: Arc<AtomicBool>,
+    auth: Arc<Auth>,
 }
 
 /// Open the port, unlock the SIM and put the modem into a known SMS state.
@@ -174,16 +182,54 @@ fn spawn_bring_up(
     true
 }
 
+// tungstenite's handshake callback type has a large error variant.
+#[allow(clippy::result_large_err)]
 fn handle_connection(stream: TcpStream, ctx: Ctx, busy: Arc<AtomicBool>) {
     let peer = stream
         .peer_addr()
         .map(|a| a.to_string())
         .unwrap_or_default();
 
-    let mut ws = match tungstenite::accept(stream) {
+    // The MCP endpoint and its metadata are plain HTTP on the same port;
+    // everything else is the WebSocket API.
+    let Some(path) = http::peek_path(&stream) else { return };
+    let path = path.split('?').next().unwrap_or("").to_string();
+    if path == "/mcp" || path.starts_with("/.well-known/") {
+        if let Ok(req) = http::read_request(&stream) {
+            http::write_response(&stream, handle_http(&req, &peer, &ctx));
+        }
+        return;
+    }
+
+    // A missing token is an anonymous caller (who may only ask for `health`);
+    // a bad one is refused at the handshake, so the client learns to sign in.
+    let mut caller = Caller::Anonymous;
+    let handshake = tungstenite::accept_hdr(
+        stream,
+        |req: &tungstenite::handshake::server::Request,
+         resp: tungstenite::handshake::server::Response| {
+            let header = req
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok());
+            match ctx.auth.caller(header) {
+                Ok(c) => {
+                    caller = c;
+                    Ok(resp)
+                }
+                Err(e) => {
+                    let mut err = tungstenite::handshake::server::ErrorResponse::new(Some(e));
+                    *err.status_mut() = tungstenite::http::StatusCode::UNAUTHORIZED;
+                    Err(err)
+                }
+            }
+        },
+    );
+    let mut ws = match handshake {
         Ok(w) => w,
-        Err(_) => return, // not a WebSocket client / handshake failed
+        Err(_) => return, // not a WebSocket client / handshake failed / bad token
     };
+    let peer = format!("{peer} {}", caller.label());
 
     // Reject a second connection at the door.
     if busy
@@ -199,7 +245,7 @@ fn handle_connection(stream: TcpStream, ctx: Ctx, busy: Arc<AtomicBool>) {
     loop {
         match ws.read() {
             Ok(Message::Text(t)) => {
-                let resp = process_message(t.as_str(), &peer, &ctx);
+                let resp = process_message(t.as_str(), &peer, &ctx, &caller);
                 if ws.send(Message::text(resp.to_string())).is_err() {
                     break;
                 }
@@ -212,8 +258,46 @@ fn handle_connection(stream: TcpStream, ctx: Ctx, busy: Arc<AtomicBool>) {
     busy.store(false, Ordering::Release);
 }
 
+/// The MCP endpoint (`POST /mcp`) and its protected-resource metadata.
+fn handle_http(req: &http::Request, peer: &str, ctx: &Ctx) -> http::Response {
+    use http::Response;
+    let path = req.path.split('?').next().unwrap_or("");
+    if path.starts_with("/.well-known/oauth-protected-resource") {
+        return Response::json(200, &ctx.auth.metadata())
+            .header("Access-Control-Allow-Origin", "*");
+    }
+    if path != "/mcp" {
+        return Response::new(404, "text/plain", "not found\n");
+    }
+    if req.method != "POST" {
+        return Response::new(405, "text/plain", "POST only\n").header("Allow", "POST");
+    }
+    let caller = match ctx.auth.caller(req.header("authorization")) {
+        Ok(Caller::Anonymous) => {
+            return Response::json(401, &json!({ "error": "sign-in required" }))
+                .header("WWW-Authenticate", &ctx.auth.www_authenticate(None));
+        }
+        Ok(c) => c,
+        Err(e) => {
+            return Response::json(401, &json!({ "error": e }))
+                .header("WWW-Authenticate", &ctx.auth.www_authenticate(Some("invalid_token")));
+        }
+    };
+    let Ok(msg) = serde_json::from_slice::<Value>(&req.body) else {
+        return Response::json(400, &json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "parse error"}}));
+    };
+    if !msg.is_object() {
+        return Response::json(400, &json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": "one JSON-RPC message per request"}}));
+    }
+    let peer = format!("mcp {peer} {}", caller.label());
+    match mcp::handle(&msg, &caller, |text| process_message(text, &peer, ctx, &caller)) {
+        Some(resp) => Response::json(200, &resp),
+        None => Response::empty(202),
+    }
+}
+
 /// Parse, execute, persist, and produce the JSON response for one request.
-fn process_message(text: &str, peer: &str, ctx: &Ctx) -> Value {
+fn process_message(text: &str, peer: &str, ctx: &Ctx, caller: &Caller) -> Value {
     let (store, status, exec) = (&ctx.store, &ctx.status, &ctx.exec);
     let started = Instant::now();
     let ts_received = now_iso();
@@ -236,6 +320,10 @@ fn process_message(text: &str, peer: &str, ctx: &Ctx) -> Value {
         .ok();
 
     let result: Result<Value, ApiError> = match body {
+        _ if !access::allowed(op_name, caller) => Err(match caller {
+            Caller::Anonymous => ApiError::new("unauthorized", "sign in first"),
+            Caller::User { .. } => ApiError::new("forbidden", "your role may not do this"),
+        }),
         RequestBody::Health => Ok(health_value(status)),
         RequestBody::ListSms => {
             run_modem(exec, |ex| ex.list_sms().map(|m| json!({ "messages": m })))

@@ -8,8 +8,13 @@ sequencing, parsing, and error mapping behind a closed set of operations.
 
 - **Transport:** WebSocket (JSON messages) over TCP. Intended to sit behind the
   reverse proxy's TLS as `wss://` (Apache `mod_proxy_wstunnel`).
-- **Single client at a time.** A second connection is rejected at connect with
+- **MCP:** the same operations as tools at `POST /mcp` on the same port, for
+  AI clients such as Claude. See [MCP connector](#mcp-connector).
+- **Single client at a time** on the WebSocket. A second connection is rejected at connect with
   `already_connected` and closed — which also serves as a liveness signal.
+- **Signed in.** voiceapi trusts access tokens from one OAuth 2.1 sign-in
+  server (see [Sign-in](#sign-in)). `health` needs no token; `list_sms` and
+  `read_sms` need role `reader`; everything else needs `admin`.
 - **SQLite is the single source of truth** for all requests and errors. Nothing
   is logged to stdout in normal operation; the only stderr output is a fatal
   startup failure (DB or listener could not be opened).
@@ -32,7 +37,7 @@ Requests carry a client-chosen `id` echoed back on the response.
 
 Errors: `{"id":N,"ok":false,"error":{"code":"...","message":"..."}}`
 (`bad_request`, `not_found`, `modem_error`, `modem_not_ready`, `storage_error`,
-`busy`, `already_connected`).
+`busy`, `already_connected`, `unauthorized`, `forbidden`).
 
 `health` answers one question — is the modem ready. When something is wrong,
 `list_errors` explains it: bring-up failures *and* failed requests (linked back to
@@ -62,6 +67,8 @@ the API and persisted in the database.
 |-----|---------|---------|
 | `VOICEAPI_TCP_ADDR` | WebSocket listener bind address | `127.0.0.1:9500` |
 | `VOICEAPI_DB` | SQLite database path | `./voiceapi.db` |
+| `VOICEAPI_AUTH_ISSUER` | the sign-in server whose tokens are accepted; without it only `health` answers | — |
+| `VOICEAPI_PUBLIC_URL` | voiceapi's base URL as clients see it (behind the proxy); the MCP endpoint is `<this>/mcp` | `http://localhost:9500` |
 
 ### First run
 
@@ -107,6 +114,38 @@ immediately at startup. It is also non-fatal: `health` reports `modem` as
 `initializing` while it runs, then `ready`, or `not_ready` if it failed (the
 reason is recorded in the `errors` table).
 
+## Sign-in
+
+voiceapi signs nobody in itself. A separate OAuth 2.1 authorization server
+(an [authd](https://github.com/kolumbs-net/auth) instance) handles sign-in
+with an outside provider and decides who has which role. voiceapi checks each
+token offline against that server's published keys: signature, issuer,
+expiry, and audience, which must be voiceapi's MCP URL
+(`VOICEAPI_PUBLIC_URL` + `/mcp`).
+
+- **MCP clients** find the sign-in server on their own: `/mcp` without a token
+  answers `401` with `WWW-Authenticate: Bearer resource_metadata=…`, and
+  `/.well-known/oauth-protected-resource` names the server (RFC 9728).
+- **WebSocket clients** send `Authorization: Bearer <token>` on the handshake.
+  Without one the connection may only call `health`; a bad token is refused
+  with `401` at the handshake. Scripts get a token from the sign-in server's
+  admin (`authd token <email> voiceapi`).
+
+## MCP connector
+
+`POST <VOICEAPI_PUBLIC_URL>/mcp`, MCP Streamable HTTP with JSON responses. The
+tools are the operations above (`health`, `list_sms`, `read_sms`,
+`delete_sms`, `list_errors`, `get_config`, `set_config`, `reconnect`,
+`check`); a caller sees only the tools their role may use. Calls go through the
+same dispatch and audit log as the WebSocket API. They are not subject to the
+single-client rule; modem access is serialized either way.
+
+Add it in Claude as a custom connector with that URL, or in Claude Code:
+
+```sh
+claude mcp add --transport http voiceapi https://example.org/api/voiceapi/mcp
+```
+
 ## Build & run
 
 ```sh
@@ -116,7 +155,20 @@ VOICEAPI_DB=/var/lib/voiceapi/voiceapi.db \
 ```
 
 `cargo test` covers PDU decoding (alphabets, addresses, timestamps, multipart
-headers) and the `+CMGL` / `+CMGR` parsing and joining.
+headers), the `+CMGL` / `+CMGR` parsing and joining, the role rules and the MCP
+handling.
+
+## Deploy
+
+`.github/workflows/deploy.yml` deploys every push to `main` to a host
+service slot: a self-hosted runner builds on the device (`deploy/build`, using
+the host's Rust toolchain manifest) and switches `current` to the new release.
+The slot gives the service `VOICEAPI_PORT` and `STATE_DIRECTORY`.
+`deploy/start` listens on `0.0.0.0:$VOICEAPI_PORT`, because the TLS reverse
+proxy runs on another host; the host firewall admits only that proxy. The
+database lives in `$STATE_DIRECTORY`. The repository variables
+`VOICEAPI_AUTH_ISSUER` and `VOICEAPI_PUBLIC_URL` are written to the slot's
+`env` file; the deploy stops if they are missing.
 
 ## Client
 
@@ -125,6 +177,7 @@ on the Pi with nothing to install. Run it from the repo root:
 
 ```sh
 python3 -m voiceapi health
+export VOICEAPI_TOKEN=…   # from the sign-in server's admin
 python3 -m voiceapi read_sms   -d '{"index": 3}'
 python3 -m voiceapi set_config -d '{"at_port": "/dev/ttyUSB5", "pin": "1234"}'
 python3 -m voiceapi reconnect
@@ -135,7 +188,8 @@ python3 -m voiceapi list_errors -d '{"limit": 5}'
 `ws://127.0.0.1:9500/` and is overridable with `--url` (or `VOICEAPI_URL`);
 `wss://` is supported for going through the TLS reverse proxy. The operation name
 is passed straight through, so the client needs no update when the server gains an
-op. Exit status is 0 when the response is `ok`, 1 otherwise — so it scripts:
+op. `--token` (or `VOICEAPI_TOKEN`) is sent as the bearer token on the
+handshake. Exit status is 0 when the response is `ok`, 1 otherwise — so it scripts:
 
 ```sh
 python3 -m voiceapi health >/dev/null || echo "voiceapi is unhappy"

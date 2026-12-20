@@ -31,7 +31,7 @@ from urllib.parse import urlparse
 DEFAULT_URL = os.environ.get("VOICEAPI_URL", "ws://127.0.0.1:9500/")
 
 
-def connect(url, timeout):
+def connect(url, timeout, token=None):
     """Open a WebSocket connection. Returns (socket, leftover_bytes)."""
     parts = urlparse(url)
     secure = parts.scheme == "wss"
@@ -53,7 +53,8 @@ def connect(url, timeout):
             "Upgrade: websocket\r\n"
             "Connection: Upgrade\r\n"
             f"Sec-WebSocket-Key: {key}\r\n"
-            "Sec-WebSocket-Version: 13\r\n\r\n"
+            + (f"Authorization: Bearer {token}\r\n" if token else "")
+            + "Sec-WebSocket-Version: 13\r\n\r\n"
         ).encode()
     )
 
@@ -143,6 +144,8 @@ def main():
                     help=f"ws:// or wss:// endpoint (default {DEFAULT_URL})")
     ap.add_argument("--id", type=int, default=1, help="request id to send (default 1)")
     ap.add_argument("--timeout", type=float, default=20.0, help="seconds (default 20)")
+    ap.add_argument("--token", default=os.environ.get("VOICEAPI_TOKEN"),
+                    help="access token from the sign-in server (default: VOICEAPI_TOKEN)")
     args = ap.parse_args()
 
     request = {"id": args.id, "op": args.op}
@@ -155,7 +158,7 @@ def main():
             sys.exit("error: -d must be a JSON object")
         request.update(extra)
 
-    sock, rest = connect(args.url, args.timeout)
+    sock, rest = connect(args.url, args.timeout, args.token)
     frames = Frames(sock, rest)
     send_text(sock, json.dumps(request))
 
