@@ -35,9 +35,6 @@ impl ApiError {
     pub fn busy(message: impl Into<String>) -> Self {
         Self::new("busy", message)
     }
-    pub fn rate_limited(message: impl Into<String>) -> Self {
-        Self::new("rate_limited", message)
-    }
     pub fn already_connected() -> Self {
         Self::new("already_connected", "another client is already connected")
     }
@@ -73,7 +70,7 @@ pub enum RequestBody {
         pin: Option<String>,
     },
     Reconnect,
-    /// Send an SMS from the SIM. Admin only, and capped per day.
+    /// Send an SMS from the SIM. Admin only.
     SendSms { to: String, text: String },
     /// Connectivity probe. Optionally targets a port without committing it to
     /// config, so candidate interfaces can be tried before `set_config`.

@@ -122,7 +122,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "send_sms",
-        description: "Send an SMS from the SIM to a phone number. It goes out in the SIM owner's name and costs money, and cannot be recalled: before calling, show the user the exact number and text and get their explicit yes. Number: + and country code, e.g. +37120000001. Long text is split into parts (each billed; at most 6); characters outside the GSM alphabet (e.g. emoji, ŗ) make it UCS2 with 70 characters per part. Sending is capped per day; the result says how many parts are left.",
+        description: "Send an SMS from the SIM to a phone number. It goes out in the SIM owner's name and costs money, and cannot be recalled: before calling, show the user the exact number and text and get their explicit yes. Number: + and country code, e.g. +37120000001. Long text is split into parts (each billed; at most 6); characters outside the GSM alphabet (e.g. emoji, ŗ) make it UCS2 with 70 characters per part.",
         schema: || json!({
             "type": "object",
             "properties": {

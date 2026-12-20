@@ -331,12 +331,9 @@ fn process_message(text: &str, peer: &str, ctx: &Ctx, caller: &Caller) -> Value 
         RequestBody::ReadSms { index } => {
             run_modem(exec, |ex| ex.read_sms(index).map(|m| json!({ "message": m })))
         }
-        RequestBody::SendSms { to, text } => sms_allowance(store).and_then(|left| {
-            run_modem(exec, |ex| {
-                let sent = ex.send_sms(&to, &text, left)?;
-                Ok(json!({ "sent": sent, "parts_left_today": left.saturating_sub(sent.parts as u32) }))
-            })
-        }),
+        RequestBody::SendSms { to, text } => {
+            run_modem(exec, |ex| ex.send_sms(&to, &text).map(|sent| json!({ "sent": sent })))
+        }
         RequestBody::DeleteSms { index } => {
             run_modem(exec, |ex| ex.delete_sms(index).map(|deleted| json!({ "deleted": deleted })))
         }
@@ -398,29 +395,6 @@ fn process_message(text: &str, peer: &str, ctx: &Ctx, caller: &Caller) -> Value 
     }
 
     resp
-}
-
-/// Default cap on SMS parts sent per rolling 24 hours (`VOICEAPI_SMS_DAILY_LIMIT`;
-/// 0 turns sending off). Each part is billed, and a token holder could
-/// otherwise run up the bill or spam in the SIM owner's name.
-const DEFAULT_SMS_DAILY_LIMIT: u32 = 20;
-
-/// How many SMS parts may still go out today, or `rate_limited` if none.
-fn sms_allowance(store: &SharedStore) -> Result<u32, ApiError> {
-    let limit = std::env::var("VOICEAPI_SMS_DAILY_LIMIT")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(DEFAULT_SMS_DAILY_LIMIT);
-    if limit == 0 {
-        return Err(ApiError::rate_limited("sending SMS is turned off on this server"));
-    }
-    let used = store.lock().unwrap().sms_parts_sent_last_day().map_err(ApiError::storage)?;
-    match limit.saturating_sub(used) {
-        0 => Err(ApiError::rate_limited(format!(
-            "daily limit reached: {used} of {limit} SMS parts sent in the last 24 hours"
-        ))),
-        left => Ok(left),
-    }
 }
 
 /// Lock the executor and run a modem op, or fail with `modem_not_ready`.

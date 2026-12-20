@@ -105,18 +105,12 @@ impl ModemExecutor {
         Ok(slots)
     }
 
-    /// Send `text` to `to`, split into parts if long; nothing is sent if it
-    /// needs more than `max_parts`. Each part is submitted on its own; if one
-    /// fails, the error says how many already went out.
-    pub fn send_sms(&mut self, to: &str, text: &str, max_parts: u32) -> Result<SentSms, ApiError> {
+    /// Send `text` to `to`, split into parts if long. Each part is submitted
+    /// on its own; if one fails, the error says how many already went out.
+    pub fn send_sms(&mut self, to: &str, text: &str) -> Result<SentSms, ApiError> {
         let submit =
             pdu::encode_submit(to, text, message_reference()).map_err(ApiError::bad_request)?;
         let total = submit.parts.len();
-        if total > max_parts as usize {
-            return Err(ApiError::rate_limited(format!(
-                "the text needs {total} SMS parts but only {max_parts} are left today"
-            )));
-        }
         let mut message_refs = Vec::new();
         for (i, part) in submit.parts.iter().enumerate() {
             let outcome = serial::submit_pdu(&mut self.port, part.tpdu_len, &part.hex)
