@@ -3,6 +3,7 @@
 
 mod api;
 mod serial;
+mod pdu;
 mod sms;
 mod store;
 
@@ -243,7 +244,7 @@ fn process_message(text: &str, peer: &str, ctx: &Ctx) -> Value {
             run_modem(exec, |ex| ex.read_sms(index).map(|m| json!({ "message": m })))
         }
         RequestBody::DeleteSms { index } => {
-            run_modem(exec, |ex| ex.delete_sms(index).map(|()| json!({})))
+            run_modem(exec, |ex| ex.delete_sms(index).map(|deleted| json!({ "deleted": deleted })))
         }
         // Pure database read: no modem executor, so it still answers while the
         // modem is not_ready — which is exactly when it is needed.

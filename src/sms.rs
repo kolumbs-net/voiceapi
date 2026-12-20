@@ -1,31 +1,49 @@
 //! The modem operation executor: the three curated SMS operations plus the
-//! text-mode response parsing. This module fully owns the serial port; the rest
+//! PDU-mode response parsing. This module fully owns the serial port; the rest
 //! of the program only ever calls `list_sms` / `read_sms` / `delete_sms`.
+//!
+//! The modem runs in PDU mode: text mode hands UCS2 bodies over as hex, drops the
+//! header that ties multipart parts together, and mangles alphanumeric senders.
+//! A multipart SMS is returned as one message carrying the slot of every part.
 
 use crate::api::ApiError;
+use crate::pdu;
 use crate::serial::{self, send_at_command, Port, CMD_TIMEOUT_MS};
-use chrono::{FixedOffset, NaiveDate, NaiveTime, TimeZone};
 use serde::Serialize;
 
-/// One stored SMS, normalized for the API (status text, ISO-8601 timestamp).
+/// One SMS, joined from its parts and normalized for the API.
 #[derive(Serialize)]
 pub struct SmsMessage {
+    /// The slot of the first part; `read_sms` and `delete_sms` accept any of `indexes`.
     pub index: u32,
+    /// Every storage slot the message occupies, in part order.
+    pub indexes: Vec<u32>,
     pub status: String,
     pub sender: Option<String>,
     pub timestamp: Option<String>,
     pub text: String,
+    /// Part numbers not (yet) in storage, for a multipart message.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing_parts: Vec<u8>,
+    /// Why the PDU could not be decoded; `pdu` then carries it raw.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decode_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pdu: Option<String>,
 }
 
 /// Owns the serial port and runs one AT sequence at a time.
 pub struct ModemExecutor {
     port: Port,
     port_name: String,
+    /// Whether the modem accepts `AT+CMGL=<stat>,1`, which lists without
+    /// marking unread messages as read. Cleared the first time it is refused.
+    list_keeps_status: bool,
 }
 
 impl ModemExecutor {
     pub fn new(port: Port, port_name: String) -> Self {
-        Self { port, port_name }
+        Self { port, port_name, list_keeps_status: true }
     }
 
     pub fn port_name(&self) -> &str {
@@ -40,27 +58,62 @@ impl ModemExecutor {
     }
 
     pub fn list_sms(&mut self) -> Result<Vec<SmsMessage>, ApiError> {
-        let resp = send_at_command(&mut self.port, "AT+CMGL=\"ALL\"", CMD_TIMEOUT_MS)
-            .map_err(ApiError::modem)?;
+        Ok(join_parts(self.list_stored()?))
+    }
+
+    /// Read a message (every part of it), which marks it read.
+    pub fn read_sms(&mut self, index: u32) -> Result<SmsMessage, ApiError> {
+        let mut parts = Vec::new();
+        for slot in self.slots_of(index)? {
+            let resp = self.command(&format!("AT+CMGR={slot}"))?;
+            map_index_error(&resp, slot)?;
+            check_generic_error(&resp)?;
+            parts.extend(parse_cmgr(slot, &resp));
+        }
+        join_parts(parts)
+            .into_iter()
+            .next()
+            .ok_or_else(|| ApiError::not_found(format!("no SMS at index {index}")))
+    }
+
+    /// Delete a message (every part of it); returns the slots freed.
+    pub fn delete_sms(&mut self, index: u32) -> Result<Vec<u32>, ApiError> {
+        let slots = self.slots_of(index)?;
+        for &slot in &slots {
+            let resp = self.command(&format!("AT+CMGD={slot}"))?;
+            map_index_error(&resp, slot)?;
+            check_generic_error(&resp)?;
+        }
+        Ok(slots)
+    }
+
+    fn command(&mut self, cmd: &str) -> Result<String, ApiError> {
+        send_at_command(&mut self.port, cmd, CMD_TIMEOUT_MS).map_err(ApiError::modem)
+    }
+
+    /// Every stored PDU, without changing any message's read status if the
+    /// modem allows it.
+    fn list_stored(&mut self) -> Result<Vec<StoredPdu>, ApiError> {
+        if self.list_keeps_status {
+            let resp = self.command("AT+CMGL=4,1")?;
+            if !rejects_parameters(&resp) {
+                check_generic_error(&resp)?;
+                return Ok(parse_cmgl(&resp));
+            }
+            self.list_keeps_status = false;
+        }
+        let resp = self.command("AT+CMGL=4")?;
         check_generic_error(&resp)?;
         Ok(parse_cmgl(&resp))
     }
 
-    pub fn read_sms(&mut self, index: u32) -> Result<SmsMessage, ApiError> {
-        let resp = send_at_command(&mut self.port, &format!("AT+CMGR={index}"), CMD_TIMEOUT_MS)
-            .map_err(ApiError::modem)?;
-        map_index_error(&resp, index)?;
-        check_generic_error(&resp)?;
-        parse_cmgr(index, &resp)
+    /// The slots of the message that occupies `index`.
+    fn slots_of(&mut self, index: u32) -> Result<Vec<u32>, ApiError> {
+        join_parts(self.list_stored()?)
+            .into_iter()
+            .find(|m| m.indexes.contains(&index))
+            .map(|m| m.indexes)
             .ok_or_else(|| ApiError::not_found(format!("no SMS at index {index}")))
-    }
-
-    pub fn delete_sms(&mut self, index: u32) -> Result<(), ApiError> {
-        let resp = send_at_command(&mut self.port, &format!("AT+CMGD={index}"), CMD_TIMEOUT_MS)
-            .map_err(ApiError::modem)?;
-        map_index_error(&resp, index)?;
-        check_generic_error(&resp)?;
-        Ok(())
     }
 }
 
@@ -92,9 +145,23 @@ fn check_generic_error(resp: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Whether a listing failed only because the modem does not take the extra
+/// parameter: a bare `ERROR`, or an "operation not supported / bad parameter" code.
+fn rejects_parameters(resp: &str) -> bool {
+    match (cms_error_code(resp), error_code(resp, "+CME ERROR:")) {
+        (Some(code), _) => matches!(code, 302..=305),
+        (None, Some(code)) => matches!(code, 4 | 50),
+        (None, None) => resp.contains("ERROR") && !resp.contains("OK"),
+    }
+}
+
 fn cms_error_code(resp: &str) -> Option<u32> {
-    let idx = resp.find("+CMS ERROR:")?;
-    resp[idx + "+CMS ERROR:".len()..]
+    error_code(resp, "+CMS ERROR:")
+}
+
+fn error_code(resp: &str, prefix: &str) -> Option<u32> {
+    let idx = resp.find(prefix)?;
+    resp[idx + prefix.len()..]
         .trim_start()
         .split(|c: char| !c.is_ascii_digit())
         .next()
@@ -103,82 +170,138 @@ fn cms_error_code(resp: &str) -> Option<u32> {
 }
 
 // ---------------------------------------------------------------------------
-// Parsing (text mode)
+// Parsing (PDU mode)
 // ---------------------------------------------------------------------------
 
-/// Parse an `AT+CMGL="ALL"` response into messages. Each record is a
-/// `+CMGL: <index>,<stat>,<oa>,<alpha>,<scts>` header followed by the body
-/// lines up to the next header or `OK`.
-fn parse_cmgl(resp: &str) -> Vec<SmsMessage> {
-    let lines: Vec<&str> = resp.lines().map(|l| l.trim_end_matches('\r')).collect();
+/// One storage slot as listed: its status and its PDU, decoded or not.
+struct StoredPdu {
+    index: u32,
+    status: String,
+    hex: String,
+    decoded: Result<pdu::Pdu, String>,
+}
+
+/// Parse an `AT+CMGL=<stat>` response. Each record is a
+/// `+CMGL: <index>,<stat>,[<alpha>],<length>` header followed by the PDU line.
+fn parse_cmgl(resp: &str) -> Vec<StoredPdu> {
     let mut out = Vec::new();
-    let mut i = 0;
-    while i < lines.len() {
-        let Some(rest) = lines[i].strip_prefix("+CMGL:") else {
-            i += 1;
+    let mut lines = resp.lines().map(str::trim).peekable();
+    while let Some(line) = lines.next() {
+        let Some(rest) = line.strip_prefix("+CMGL:") else {
             continue;
         };
         let fields = split_fields(rest.trim());
-        let index = fields.first().and_then(|s| s.trim().parse::<u32>().ok());
-        i += 1;
-        let body = collect_body(&lines, &mut i);
-        if let Some(index) = index {
-            out.push(SmsMessage {
-                index,
-                status: normalize_status(field(&fields, 1)),
-                sender: opt(field(&fields, 2)),
-                timestamp: field(&fields, 4).and_then(|s| parse_scts(&s)).or_else(|| field(&fields, 4)),
-                text: body,
-            });
+        let hex = pdu_line(&mut lines);
+        if let (Some(index), Some(hex)) = (field(&fields, 0).and_then(|s| s.parse().ok()), hex) {
+            out.push(stored(index, field(&fields, 1), hex));
         }
     }
     out
 }
 
-/// Parse an `AT+CMGR=<index>` response. The header is
-/// `+CMGR: <stat>,<oa>,<alpha>,<scts>` (no index — supplied by the caller),
-/// followed by the body lines up to `OK`.
-fn parse_cmgr(index: u32, resp: &str) -> Option<SmsMessage> {
-    let lines: Vec<&str> = resp.lines().map(|l| l.trim_end_matches('\r')).collect();
-    let mut i = 0;
-    while i < lines.len() {
-        if let Some(rest) = lines[i].strip_prefix("+CMGR:") {
+/// Parse an `AT+CMGR=<index>` response: `+CMGR: <stat>,[<alpha>],<length>` and
+/// the PDU line (the index is the caller's). An empty slot has no header.
+fn parse_cmgr(index: u32, resp: &str) -> Option<StoredPdu> {
+    let mut lines = resp.lines().map(str::trim).peekable();
+    while let Some(line) = lines.next() {
+        if let Some(rest) = line.strip_prefix("+CMGR:") {
             let fields = split_fields(rest.trim());
-            i += 1;
-            let body = collect_body(&lines, &mut i);
-            return Some(SmsMessage {
-                index,
-                status: normalize_status(field(&fields, 0)),
-                sender: opt(field(&fields, 1)),
-                timestamp: field(&fields, 3).and_then(|s| parse_scts(&s)).or_else(|| field(&fields, 3)),
-                text: body,
-            });
+            return pdu_line(&mut lines).map(|hex| stored(index, field(&fields, 0), hex));
         }
-        i += 1;
     }
     None
 }
 
-/// Collect body lines starting at `*i` until the next `+CMGL:`/`+CMGR:` header
-/// or the terminating `OK`. Advances `*i` past the consumed body.
-fn collect_body(lines: &[&str], i: &mut usize) -> String {
-    let mut body: Vec<&str> = Vec::new();
-    while *i < lines.len() {
-        let l = lines[*i];
-        if l.starts_with("+CMGL:") || l.starts_with("+CMGR:") || l.trim() == "OK" {
-            break;
-        }
-        body.push(l);
-        *i += 1;
+/// The PDU that follows a header: the next non-empty line, unless the
+/// record has none and the next header or the final `OK` comes first.
+fn pdu_line<'a>(lines: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>) -> Option<String> {
+    while lines.peek().is_some_and(|l| l.is_empty()) {
+        lines.next();
     }
-    while body.last().is_some_and(|l| l.trim().is_empty()) {
-        body.pop();
+    let next = *lines.peek()?;
+    if next.starts_with('+') || next == "OK" || next.contains("ERROR") {
+        return None;
     }
-    body.join("\n")
+    lines.next().map(str::to_string)
 }
 
-/// Split a comma-separated AT field list, keeping commas that are inside
-/// double quotes together (e.g. the `<scts>` value `"24/07/18,10:22:04+12"`).
+fn stored(index: u32, stat: Option<String>, hex: String) -> StoredPdu {
+    StoredPdu { index, status: normalize_status(stat), decoded: pdu::decode(&hex), hex }
+}
+
+/// Join the parts of multipart messages (same sender, reference and part count)
+/// into one message each; anything else is a message on its own. The result is
+/// ordered by the slot of each message's first part.
+fn join_parts(stored: Vec<StoredPdu>) -> Vec<SmsMessage> {
+    type Key = (Option<String>, u16, u8);
+    let mut singles = Vec::new();
+    let mut groups: Vec<(Key, Vec<(u8, StoredPdu)>)> = Vec::new();
+
+    for s in stored {
+        let concat = s.decoded.as_ref().ok().and_then(|p| p.concat);
+        let Some(c) = concat else {
+            singles.push(single(s));
+            continue;
+        };
+        let key = (s.decoded.as_ref().ok().and_then(|p| p.address.clone()), c.reference, c.total);
+        match groups.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, parts)) => parts.push((c.seq, s)),
+            None => groups.push((key, vec![(c.seq, s)])),
+        }
+    }
+
+    let mut out = singles;
+    for ((sender, _, total), mut parts) in groups {
+        parts.sort_by_key(|(seq, s)| (*seq, s.index));
+        parts.dedup_by_key(|(seq, _)| *seq);
+        let present: Vec<u8> = parts.iter().map(|(seq, _)| *seq).collect();
+        let unread = parts.iter().any(|(_, s)| s.status == "unread");
+        let first_status = parts[0].1.status.clone();
+        let mut indexes = Vec::new();
+        let mut timestamp = None;
+        let mut bodies = Vec::new();
+        for (_, s) in parts {
+            indexes.push(s.index);
+            if let Ok(p) = s.decoded {
+                timestamp = timestamp.or(p.timestamp);
+                bodies.push(p.body);
+            }
+        }
+        out.push(SmsMessage {
+            index: indexes[0],
+            indexes,
+            status: if unread { "unread".to_string() } else { first_status },
+            sender,
+            timestamp,
+            text: pdu::join_bodies(bodies),
+            missing_parts: (1..=total).filter(|n| !present.contains(n)).collect(),
+            decode_error: None,
+            pdu: None,
+        });
+    }
+    out.sort_by_key(|m| m.index);
+    out
+}
+
+fn single(s: StoredPdu) -> SmsMessage {
+    let (sender, timestamp, text, decode_error, pdu) = match s.decoded {
+        Ok(p) => (p.address, p.timestamp, p.body.into_string(), None, None),
+        Err(e) => (None, None, String::new(), Some(e), Some(s.hex)),
+    };
+    SmsMessage {
+        index: s.index,
+        indexes: vec![s.index],
+        status: s.status,
+        sender,
+        timestamp,
+        text,
+        missing_parts: Vec::new(),
+        decode_error,
+        pdu,
+    }
+}
+
+/// Split a comma-separated AT field list, keeping commas inside double quotes.
 fn split_fields(s: &str) -> Vec<String> {
     let mut fields = Vec::new();
     let mut cur = String::new();
@@ -200,121 +323,107 @@ fn field(fields: &[String], idx: usize) -> Option<String> {
     fields.get(idx).map(|s| s.trim().to_string())
 }
 
-/// Non-empty variant of a field value.
-fn opt(v: Option<String>) -> Option<String> {
-    v.filter(|s| !s.is_empty())
-}
-
+/// PDU mode reports the status as a number.
 fn normalize_status(stat: Option<String>) -> String {
     match stat.as_deref() {
-        Some("REC UNREAD") => "unread",
-        Some("REC READ") => "read",
-        Some("STO UNSENT") => "unsent",
-        Some("STO SENT") => "sent",
+        Some("0") => "unread",
+        Some("1") => "read",
+        Some("2") => "unsent",
+        Some("3") => "sent",
         Some(other) => return other.to_string(),
         None => "unknown",
     }
     .to_string()
 }
 
-/// Convert a modem SCTS `yy/MM/dd,HH:mm:ss±zz` (tz in quarter-hours) to RFC-3339.
-/// Returns `None` if it cannot be parsed (caller falls back to the raw string).
-fn parse_scts(scts: &str) -> Option<String> {
-    let (date_part, time_part) = scts.split_once(',')?;
-
-    let mut d = date_part.split('/');
-    let yy: i32 = d.next()?.trim().parse().ok()?;
-    let mm: u32 = d.next()?.parse().ok()?;
-    let dd: u32 = d.next()?.parse().ok()?;
-
-    // Split the trailing timezone (leading + or - after the seconds).
-    let sign_pos = time_part.rfind(['+', '-'])?;
-    let (hms, tz) = time_part.split_at(sign_pos);
-    let sign = if tz.starts_with('-') { -1 } else { 1 };
-    let quarters: i32 = tz[1..].trim().parse().ok()?;
-    let offset_secs = sign * quarters * 15 * 60;
-
-    let mut t = hms.split(':');
-    let h: u32 = t.next()?.parse().ok()?;
-    let min: u32 = t.next()?.parse().ok()?;
-    let sec: u32 = t.next()?.parse().ok()?;
-
-    let date = NaiveDate::from_ymd_opt(2000 + yy, mm, dd)?;
-    let time = NaiveTime::from_hms_opt(h, min, sec)?;
-    let offset = FixedOffset::east_opt(offset_secs)?;
-    let dt = offset.from_local_datetime(&date.and_time(time)).single()?;
-    Some(dt.to_rfc3339())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn parses_scts_quarter_hour_offset() {
-        assert_eq!(
-            parse_scts("24/07/18,10:22:04+12").as_deref(),
-            Some("2024-07-18T10:22:04+03:00")
-        );
-        assert_eq!(
-            parse_scts("24/12/31,23:59:59-08").as_deref(),
-            Some("2024-12-31T23:59:59-02:00")
-        );
-        assert_eq!(parse_scts("garbage"), None);
+    const PLAIN: &str = "07917321000000F0040B917321000000F100006270522174022119C8329BFD066D78F7B79C4DDEF840B54D190440BFDB65";
+    const UCS2_P1: &str = "07917321000000F0440B917321000000F10008627052217402210E0500032A0201004800690020D83D";
+    const UCS2_P2: &str = "07917321000000F0440B917321000000F1000862705221741221140500032A0202DE00002000740068006500720065";
+    const GSM7_C1: &str = "07917321000000F0440B917321000000F10000627052217402211206080412340301D0B09C0E7ABBCB2C10";
+    const GSM7_C3: &str = "07917321000000F0440B917321000000F10000627052217402211306080412340303F0B09C0EA2A3E5E5B20B";
+
+    fn cmgl(records: &[(u32, u8, &str)]) -> String {
+        let mut resp = "AT+CMGL=4,1\r\n".to_string();
+        for (index, stat, hex) in records {
+            resp += &format!("+CMGL: {index},{stat},,{}\r\n{hex}\r\n", hex.len() / 2);
+        }
+        resp + "\r\nOK\r\n"
     }
 
     #[test]
-    fn splits_quoted_fields_keeping_inner_comma() {
-        let f = split_fields(r#"1,"REC READ","+37120000000","","24/07/18,10:22:04+12""#);
-        assert_eq!(f[0], "1");
-        assert_eq!(f[1], "REC READ");
-        assert_eq!(f[2], "+37120000000");
-        assert_eq!(f[3], "");
-        assert_eq!(f[4], "24/07/18,10:22:04+12"); // inner comma preserved
-    }
-
-    #[test]
-    fn parses_cmgl_multiple_records_and_multiline_body() {
-        let resp = "AT+CMGL=\"ALL\"\r\n\
-            +CMGL: 1,\"REC READ\",\"+37120000000\",\"\",\"24/07/18,10:22:04+12\"\r\n\
-            Hello there\r\n\
-            +CMGL: 2,\"REC UNREAD\",\"+37129999999\",\"\",\"24/07/18,11:00:00+12\"\r\n\
-            Second message\r\n\
-            line two\r\n\
-            OK\r\n";
-        let msgs = parse_cmgl(resp);
+    fn lists_single_and_joined_multipart_messages() {
+        let resp = cmgl(&[(0, 1, PLAIN), (4, 0, UCS2_P2), (3, 1, UCS2_P1)]);
+        let msgs = join_parts(parse_cmgl(&resp));
         assert_eq!(msgs.len(), 2);
 
-        assert_eq!(msgs[0].index, 1);
+        assert_eq!(msgs[0].index, 0);
+        assert_eq!(msgs[0].indexes, vec![0]);
         assert_eq!(msgs[0].status, "read");
-        assert_eq!(msgs[0].sender.as_deref(), Some("+37120000000"));
-        assert_eq!(msgs[0].timestamp.as_deref(), Some("2024-07-18T10:22:04+03:00"));
-        assert_eq!(msgs[0].text, "Hello there");
+        assert_eq!(msgs[0].sender.as_deref(), Some("+37120000001"));
+        assert_eq!(msgs[0].timestamp.as_deref(), Some("2026-07-25T12:47:20+03:00"));
+        assert_eq!(msgs[0].text, "Hello [world] 5€ @home");
 
-        assert_eq!(msgs[1].index, 2);
+        assert_eq!(msgs[1].index, 3);
+        assert_eq!(msgs[1].indexes, vec![3, 4]);
         assert_eq!(msgs[1].status, "unread");
-        assert_eq!(msgs[1].text, "Second message\nline two");
+        assert_eq!(msgs[1].text, "Hi 😀 there");
+        assert!(msgs[1].missing_parts.is_empty());
+    }
+
+    #[test]
+    fn reports_missing_parts() {
+        let msgs = join_parts(parse_cmgl(&cmgl(&[(7, 0, GSM7_C3), (6, 0, GSM7_C1)])));
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].indexes, vec![6, 7]);
+        assert_eq!(msgs[0].text, "Part one, part three.");
+        assert_eq!(msgs[0].missing_parts, vec![2]);
+    }
+
+    #[test]
+    fn keeps_an_undecodable_pdu_visible() {
+        let msgs = join_parts(parse_cmgl(&cmgl(&[(2, 0, "0791ABCD")])));
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].index, 2);
+        assert!(msgs[0].decode_error.is_some());
+        assert_eq!(msgs[0].pdu.as_deref(), Some("0791ABCD"));
+    }
+
+    #[test]
+    fn a_record_without_its_pdu_does_not_swallow_the_next() {
+        let resp = format!("+CMGL: 1,0,,0\r\n+CMGL: 2,1,,{}\r\n{PLAIN}\r\nOK\r\n", PLAIN.len() / 2);
+        let stored = parse_cmgl(&resp);
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].index, 2);
     }
 
     #[test]
     fn parses_empty_cmgl() {
-        assert!(parse_cmgl("AT+CMGL=\"ALL\"\r\nOK\r\n").is_empty());
+        assert!(parse_cmgl("AT+CMGL=4,1\r\nOK\r\n").is_empty());
     }
 
     #[test]
     fn parses_cmgr_single_record() {
-        let resp = "+CMGR: \"REC READ\",\"+37120000000\",\"\",\"24/07/18,10:22:04+12\"\r\n\
-            Body text\r\nOK\r\n";
-        let m = parse_cmgr(7, resp).expect("a message");
-        assert_eq!(m.index, 7); // supplied by caller
-        assert_eq!(m.status, "read");
-        assert_eq!(m.sender.as_deref(), Some("+37120000000"));
-        assert_eq!(m.text, "Body text");
+        let resp = format!("AT+CMGR=5\r\n+CMGR: 0,,{}\r\n{PLAIN}\r\n\r\nOK\r\n", PLAIN.len() / 2);
+        let s = parse_cmgr(5, &resp).expect("a message");
+        assert_eq!(s.index, 5);
+        assert_eq!(s.status, "unread");
+        assert!(s.decoded.is_ok());
     }
 
     #[test]
     fn cmgr_empty_slot_is_none() {
-        assert!(parse_cmgr(7, "OK\r\n").is_none());
+        assert!(parse_cmgr(7, "AT+CMGR=7\r\nOK\r\n").is_none());
+        assert!(parse_cmgr(7, "+CMGR: 0,,0\r\n\r\nOK\r\n").is_none());
+    }
+
+    #[test]
+    fn splits_quoted_fields_keeping_inner_comma() {
+        let f = split_fields(r#"1,"a,b",,24"#);
+        assert_eq!(f, vec!["1", "a,b", "", "24"]);
     }
 
     #[test]
@@ -322,5 +431,14 @@ mod tests {
         assert_eq!(cms_error_code("\r\n+CMS ERROR: 321\r\n"), Some(321));
         assert_eq!(cms_error_code("+CMS ERROR: 500 extra"), Some(500));
         assert_eq!(cms_error_code("OK"), None);
+    }
+
+    #[test]
+    fn recognises_a_refused_list_parameter() {
+        assert!(rejects_parameters("AT+CMGL=4,1\r\nERROR\r\n"));
+        assert!(rejects_parameters("+CMS ERROR: 303\r\n"));
+        assert!(rejects_parameters("+CME ERROR: 50\r\n"));
+        assert!(!rejects_parameters("+CMS ERROR: 314\r\n"));
+        assert!(!rejects_parameters("OK\r\n"));
     }
 }

@@ -20,9 +20,9 @@ Requests carry a client-chosen `id` echoed back on the response.
 
 | request | response |
 |---------|----------|
-| `{"id":1,"op":"list_sms"}` | `{"id":1,"ok":true,"messages":[{index,status,sender,timestamp,text}]}` |
+| `{"id":1,"op":"list_sms"}` | `{"id":1,"ok":true,"messages":[{index,indexes,status,sender,timestamp,text}]}` |
 | `{"id":2,"op":"read_sms","index":5}` | `{"id":2,"ok":true,"message":{...}}` |
-| `{"id":3,"op":"delete_sms","index":5}` | `{"id":3,"ok":true}` |
+| `{"id":3,"op":"delete_sms","index":5}` | `{"id":3,"ok":true,"deleted":[5]}` |
 | `{"id":4,"op":"health"}` | `{"id":4,"ok":true,"status":{modem,sim,started_at,uptime_s}}` |
 | `{"id":5,"op":"list_errors","limit":20}` | `{"id":5,"ok":true,"errors":[{rowid,ts,severity,context,message,req_rowid}]}` |
 | `{"id":6,"op":"get_config"}` | `{"id":6,"ok":true,"config":{"at_port":"/dev/ttyUSB2","pin_set":true}}` |
@@ -39,8 +39,18 @@ Errors: `{"id":N,"ok":false,"error":{"code":"...","message":"..."}}`
 the request via `req_rowid`), newest first. `limit` defaults to 20, max 200. It is
 a plain database read, so it still answers while the modem is `not_ready`.
 
-SMS index is the modem's native storage slot; `read_sms` marks a message read;
-bodies are handled in text mode (`AT+CMGF=1`).
+The modem runs in PDU mode (`AT+CMGF=0`) and voiceapi decodes each message
+itself: GSM 7-bit (with the extension table), 8-bit and UCS2 bodies, and
+alphanumeric senders such as `WhatsApp`. A multipart SMS is joined into one
+message. `index` is the storage slot of its first part and `indexes` lists the
+slots of all parts; `read_sms` and `delete_sms` accept any of them and act on
+the whole message. A part that has not arrived yet is listed in
+`missing_parts`. A PDU that cannot be decoded is still listed, with
+`decode_error` and the raw `pdu`, so it can be deleted.
+
+`list_sms` leaves read status alone where the modem allows it
+(`AT+CMGL=4,1`); `read_sms` marks the message read. Timestamps are the service
+centre's, in RFC 3339 with the sender's network offset.
 
 ## Configuration (environment)
 
@@ -105,7 +115,8 @@ VOICEAPI_DB=/var/lib/voiceapi/voiceapi.db \
   ./target/release/voiceapi
 ```
 
-`cargo test` covers the SMS response parsing (`+CMGL` / `+CMGR` / SCTS).
+`cargo test` covers PDU decoding (alphabets, addresses, timestamps, multipart
+headers) and the `+CMGL` / `+CMGR` parsing and joining.
 
 ## Client
 

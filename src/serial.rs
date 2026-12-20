@@ -1,5 +1,5 @@
 //! Serial transport to the modem: opening the AT port, the synchronous
-//! AT-command helper, and the bootstrap bring-up (SIM PIN, SMS mode).
+//! AT-command helper, and the bootstrap bring-up (SIM PIN, SMS PDU mode).
 //!
 //! Nothing here logs to stdout. Failures are returned as `Err(String)` so the
 //! caller can record them in the database. The only console output in the whole
@@ -149,13 +149,13 @@ pub fn health_check(port: &mut Port, pin: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
-/// Put the modem into a known SMS state: text mode, and suppress unsolicited
+/// Put the modem into a known SMS state: PDU mode, and suppress unsolicited
 /// new-message indications so incoming SMS are stored but not pushed as URCs
 /// (keeps the serial line quiet except during a command).
 pub fn sms_init(port: &mut Port) -> Result<(), String> {
-    let resp = send_at_command(port, "AT+CMGF=1", CMD_TIMEOUT_MS)?;
+    let resp = send_at_command(port, "AT+CMGF=0", CMD_TIMEOUT_MS)?;
     if !resp.contains("OK") {
-        return Err("failed to set SMS text mode (AT+CMGF=1)".to_string());
+        return Err("failed to set SMS PDU mode (AT+CMGF=0)".to_string());
     }
     // mode=1 (discard/no-buffer of URCs), mt=0 (no delivery indications — SMS
     // stored on the modem/SIM and retrieved via list_sms).
