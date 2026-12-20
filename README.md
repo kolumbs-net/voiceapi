@@ -34,6 +34,7 @@ Requests carry a client-chosen `id` echoed back on the response.
 | `{"id":7,"op":"set_config","at_port":"...","pin":"1234"}` | same shape as `get_config` |
 | `{"id":8,"op":"reconnect"}` | `{"id":8,"ok":true,"status":{...}}` |
 | `{"id":9,"op":"check","at_port":"/dev/ttyUSB2"}` | `{"id":9,"ok":true,"check":{"port":"...","reply":"OK"}}` |
+| `{"id":10,"op":"send_sms","to":"+37120000001","text":"Hi"}` | `{"id":10,"ok":true,"sent":{to,encoding,parts,message_refs}}` |
 
 Errors: `{"id":N,"ok":false,"error":{"code":"...","message":"..."}}`
 (`bad_request`, `not_found`, `modem_error`, `modem_not_ready`, `storage_error`,
@@ -52,6 +53,13 @@ slots of all parts; `read_sms` and `delete_sms` accept any of them and act on
 the whole message. A part that has not arrived yet is listed in
 `missing_parts`. A PDU that cannot be decoded is still listed, with
 `decode_error` and the raw `pdu`, so it can be deleted.
+
+`send_sms` (admin only) encodes the text itself: GSM 7-bit when every
+character is in the GSM alphabet, otherwise UCS2. Long text is split into at
+most 6 concatenated parts (153 GSM / 67 UCS2 characters each, 160 / 70 for a
+single SMS); each part is billed. The number is `+` and 3–15 digits (spaces
+and dashes ignored). There is no count limit: role `admin` is the gate. If a
+later part fails, the error says how many were already sent.
 
 `list_sms` leaves read status alone where the modem allows it
 (`AT+CMGL=4,1`); `read_sms` marks the message read. Timestamps are the service
@@ -136,7 +144,7 @@ expiry, and audience, which must be voiceapi's MCP URL
 `POST <VOICEAPI_PUBLIC_URL>/mcp`, MCP Streamable HTTP with JSON responses. The
 tools are the operations above (`health`, `list_sms`, `read_sms`,
 `delete_sms`, `list_errors`, `get_config`, `set_config`, `reconnect`,
-`check`); a caller sees only the tools their role may use. Calls go through the
+`check`, `send_sms`); a caller sees only the tools their role may use. Calls go through the
 same dispatch and audit log as the WebSocket API. They are not subject to the
 single-client rule; modem access is serialized either way.
 

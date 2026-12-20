@@ -1,6 +1,7 @@
-//! Decoder for SMS PDUs as the modem stores them in PDU mode (3GPP TS 23.040):
-//! SMS-DELIVER (received) and SMS-SUBMIT (stored outgoing) messages, GSM 7-bit,
-//! 8-bit and UCS2 bodies, and the concatenation header that joins multipart SMS.
+//! SMS PDUs in PDU mode (3GPP TS 23.040). Decoding: SMS-DELIVER (received) and
+//! SMS-SUBMIT (stored outgoing) messages, GSM 7-bit, 8-bit and UCS2 bodies, and
+//! the concatenation header that joins multipart SMS. Encoding: SMS-SUBMIT for
+//! sending, split into parts when the text is long.
 
 use chrono::{FixedOffset, NaiveDate, NaiveTime, TimeZone};
 
@@ -315,6 +316,164 @@ fn scts(b: &[u8]) -> Option<String> {
     Some(dt.to_rfc3339())
 }
 
+// ---------------------------------------------------------------------------
+// Encoding (SMS-SUBMIT)
+// ---------------------------------------------------------------------------
+
+/// The most parts one message may be split into: each part is billed as an SMS.
+pub const MAX_PARTS: usize = 6;
+
+/// One SMS-SUBMIT ready for `AT+CMGS`.
+#[derive(Debug, PartialEq)]
+pub struct SubmitPart {
+    /// SMSC octet (`00`: use the SIM's service centre) followed by the TPDU, as hex.
+    pub hex: String,
+    /// TPDU length in octets, the `AT+CMGS=<length>` argument.
+    pub tpdu_len: usize,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Submit {
+    /// The recipient as it is sent: `+` and digits, or national digits.
+    pub to: String,
+    /// `gsm7` or `ucs2`.
+    pub encoding: &'static str,
+    pub parts: Vec<SubmitPart>,
+}
+
+/// A phone number as voiceapi accepts it: an optional `+`, then 3 to 15
+/// digits. Spaces, dashes, dots and parentheses are ignored. Short codes and
+/// alphanumeric recipients cannot be dialled from a SIM and are refused.
+pub fn normalize_number(raw: &str) -> Result<String, String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '-' | '.' | '(' | ')'))
+        .collect();
+    let digits = cleaned.strip_prefix('+').unwrap_or(&cleaned);
+    if (3..=15).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()) {
+        Ok(cleaned)
+    } else {
+        Err(format!("not a phone number: {raw:?} (expected + and 3-15 digits)"))
+    }
+}
+
+/// Encode `text` to `to` as one or more SMS-SUBMIT PDUs. GSM 7-bit when every
+/// character is in the default alphabet or its extension table, UCS2 otherwise.
+/// Long text is split into concatenated parts sharing `reference`, never inside
+/// an escape sequence or a surrogate pair.
+pub fn encode_submit(to: &str, text: &str, reference: u8) -> Result<Submit, String> {
+    let to = normalize_number(to)?;
+    if text.is_empty() {
+        return Err("text is empty".into());
+    }
+    let (encoding, dcs, chunks): (_, u8, Vec<Vec<u16>>) =
+        match gsm7_encode(text) {
+            Some(septets) => ("gsm7", 0x00, split_units(septets, 153, 160)),
+            None => {
+                let units: Vec<Vec<u16>> = text
+                    .chars()
+                    .map(|c| c.encode_utf16(&mut [0u16; 2]).to_vec())
+                    .collect();
+                ("ucs2", 0x08, split_units(units, 67, 70))
+            }
+        };
+    if chunks.len() > MAX_PARTS {
+        return Err(format!(
+            "text needs {} SMS parts; at most {MAX_PARTS} are sent per message",
+            chunks.len()
+        ));
+    }
+    let total = chunks.len() as u8;
+    let parts = chunks
+        .iter()
+        .enumerate()
+        .map(|(i, chunk)| {
+            let udh = (total > 1).then(|| [0x05, 0x00, 0x03, reference, total, i as u8 + 1]);
+            submit_tpdu(&to, dcs, udh.as_ref().map(|h| &h[..]), chunk)
+        })
+        .collect();
+    Ok(Submit { to, encoding, parts })
+}
+
+/// Septet groups, one per character (two for an extension character), or
+/// `None` if a character is outside GSM 03.38.
+fn gsm7_encode(text: &str) -> Option<Vec<Vec<u16>>> {
+    text.chars()
+        .map(|c| {
+            if let Some(i) = GSM7_BASIC.chars().position(|b| b == c).filter(|&i| i != 0x1B) {
+                return Some(vec![i as u16]);
+            }
+            (0u8..0x80)
+                .find(|&s| gsm7_extension(s) == Some(c))
+                .map(|s| vec![0x1B, u16::from(s)])
+        })
+        .collect()
+}
+
+/// Keep whole groups together: one part if everything fits in `single`, else
+/// parts of at most `cap` units each.
+fn split_units(groups: Vec<Vec<u16>>, cap: usize, single: usize) -> Vec<Vec<u16>> {
+    let total: usize = groups.iter().map(Vec::len).sum();
+    if total <= single {
+        return vec![groups.concat()];
+    }
+    let mut parts: Vec<Vec<u16>> = vec![Vec::new()];
+    for g in groups {
+        if parts.last().unwrap().len() + g.len() > cap {
+            parts.push(Vec::new());
+        }
+        parts.last_mut().unwrap().extend(g);
+    }
+    parts
+}
+
+fn submit_tpdu(to: &str, dcs: u8, udh: Option<&[u8]>, units: &[u16]) -> SubmitPart {
+    // SMS-SUBMIT, relative validity period, UDHI when there is a header.
+    let mut t = vec![0x11 | if udh.is_some() { 0x40 } else { 0x00 }, 0x00];
+    let digits = to.strip_prefix('+').unwrap_or(to);
+    t.push(digits.len() as u8);
+    t.push(if to.starts_with('+') { 0x91 } else { 0x81 });
+    for pair in digits.as_bytes().chunks(2) {
+        let lo = pair[0] - b'0';
+        let hi = pair.get(1).map_or(0x0F, |d| d - b'0');
+        t.push(hi << 4 | lo);
+    }
+    t.push(0x00); // PID
+    t.push(dcs);
+    t.push(0xAD); // validity: 7 days
+    let header = udh.map(|h| h.to_vec()).unwrap_or_default();
+    if dcs == 0x00 {
+        let skip = (header.len() * 8).div_ceil(7);
+        let mut septets = vec![0u8; skip];
+        septets.extend(units.iter().map(|&u| u as u8));
+        let mut packed = gsm7_pack(&septets);
+        packed[..header.len()].copy_from_slice(&header);
+        t.push(septets.len() as u8);
+        t.extend(packed);
+    } else {
+        let mut ud = header;
+        ud.extend(units.iter().flat_map(|u| u.to_be_bytes()));
+        t.push(ud.len() as u8);
+        t.extend(ud);
+    }
+    let hex: String = std::iter::once(0u8).chain(t.iter().copied()).map(|b| format!("{b:02X}")).collect();
+    SubmitPart { hex, tpdu_len: t.len() }
+}
+
+fn gsm7_pack(septets: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; (septets.len() * 7).div_ceil(8)];
+    for (i, &s) in septets.iter().enumerate() {
+        let bit = i * 7;
+        let v = u16::from(s & 0x7F) << (bit % 8);
+        out[bit / 8] |= v as u8;
+        if let Some(next) = out.get_mut(bit / 8 + 1) {
+            *next |= (v >> 8) as u8;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -398,5 +557,76 @@ mod tests {
         for cut in (2..full.len()).step_by(2) {
             let _ = decode(&full[..cut]);
         }
+    }
+
+    fn round_trip(p: &SubmitPart) -> Pdu {
+        assert_eq!(p.hex.len() / 2, p.tpdu_len + 1);
+        decode(&p.hex).unwrap()
+    }
+
+    #[test]
+    fn encodes_a_short_gsm7_message() {
+        let s = encode_submit("+371 2000-0001", "Hello [world] 5€ @home", 0).unwrap();
+        assert_eq!(s.to, "+37120000001");
+        assert_eq!(s.encoding, "gsm7");
+        assert_eq!(s.parts.len(), 1);
+        let p = round_trip(&s.parts[0]);
+        assert_eq!(p.address.as_deref(), Some("+37120000001"));
+        assert_eq!(p.concat, None);
+        assert_eq!(text(p), "Hello [world] 5€ @home");
+    }
+
+    #[test]
+    fn encodes_the_reference_submit_pdu() {
+        // "hellohello" to a national number, checked against a known PDU layout.
+        let s = encode_submit("46708251358", "hellohello", 0).unwrap();
+        assert_eq!(s.parts[0].hex, "0011000B816407281553F80000AD0AE8329BFD4697D9EC37");
+        assert_eq!(s.parts[0].tpdu_len, 23);
+    }
+
+    #[test]
+    fn falls_back_to_ucs2() {
+        let s = encode_submit("+37120000001", "Labdien, ŗūķ 😀", 0).unwrap();
+        assert_eq!(s.encoding, "ucs2");
+        assert_eq!(text(round_trip(&s.parts[0])), "Labdien, ŗūķ 😀");
+    }
+
+    #[test]
+    fn splits_long_gsm7_text_without_breaking_escapes() {
+        let long = "€".repeat(100); // 200 septets
+        let s = encode_submit("+37120000001", &long, 7).unwrap();
+        assert_eq!(s.parts.len(), 2);
+        let decoded: Vec<Pdu> = s.parts.iter().map(round_trip).collect();
+        assert_eq!(decoded[0].concat, Some(Concat { reference: 7, total: 2, seq: 1 }));
+        assert_eq!(decoded[1].concat, Some(Concat { reference: 7, total: 2, seq: 2 }));
+        let joined: String = decoded.into_iter().map(text).collect();
+        assert_eq!(joined, long);
+    }
+
+    #[test]
+    fn splits_long_ucs2_text_without_breaking_surrogates() {
+        let long = "😀".repeat(40); // 80 UTF-16 units
+        let s = encode_submit("+37120000001", &long, 9).unwrap();
+        assert_eq!(s.parts.len(), 2);
+        let bodies = s.parts.iter().map(|p| round_trip(p).body).collect();
+        assert_eq!(join_bodies(bodies), long);
+    }
+
+    #[test]
+    fn exact_single_part_limits() {
+        assert_eq!(encode_submit("+371", &"a".repeat(160), 0).unwrap().parts.len(), 1);
+        assert_eq!(encode_submit("+371", &"a".repeat(161), 0).unwrap().parts.len(), 2);
+        assert_eq!(encode_submit("+371", &"ā".repeat(70), 0).unwrap().parts.len(), 1);
+        assert_eq!(encode_submit("+371", &"ā".repeat(71), 0).unwrap().parts.len(), 2);
+    }
+
+    #[test]
+    fn refuses_bad_input() {
+        assert!(encode_submit("+37120000001", "", 0).is_err());
+        assert!(encode_submit("WhatsApp", "hi", 0).is_err());
+        assert!(encode_submit("+1", "hi", 0).is_err());
+        assert!(encode_submit("+1234567890123456", "hi", 0).is_err());
+        assert!(encode_submit("+37120000001", &"a".repeat(153 * MAX_PARTS + 1), 0).is_err());
+        assert_eq!(encode_submit("+37120000001", &"a".repeat(153 * MAX_PARTS), 0).unwrap().parts.len(), MAX_PARTS);
     }
 }

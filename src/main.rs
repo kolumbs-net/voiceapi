@@ -331,6 +331,9 @@ fn process_message(text: &str, peer: &str, ctx: &Ctx, caller: &Caller) -> Value 
         RequestBody::ReadSms { index } => {
             run_modem(exec, |ex| ex.read_sms(index).map(|m| json!({ "message": m })))
         }
+        RequestBody::SendSms { to, text } => {
+            run_modem(exec, |ex| ex.send_sms(&to, &text).map(|sent| json!({ "sent": sent })))
+        }
         RequestBody::DeleteSms { index } => {
             run_modem(exec, |ex| ex.delete_sms(index).map(|deleted| json!({ "deleted": deleted })))
         }

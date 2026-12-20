@@ -1,6 +1,6 @@
-//! The modem operation executor: the three curated SMS operations plus the
-//! PDU-mode response parsing. This module fully owns the serial port; the rest
-//! of the program only ever calls `list_sms` / `read_sms` / `delete_sms`.
+//! The modem operation executor: the curated SMS operations plus the PDU-mode
+//! response parsing. This module fully owns the serial port; the rest of the
+//! program only ever calls `list_sms` / `read_sms` / `delete_sms` / `send_sms`.
 //!
 //! The modem runs in PDU mode: text mode hands UCS2 bodies over as hex, drops the
 //! header that ties multipart parts together, and mangles alphanumeric senders.
@@ -30,6 +30,24 @@ pub struct SmsMessage {
     pub decode_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pdu: Option<String>,
+}
+
+/// The outcome of `send_sms`.
+#[derive(Serialize)]
+pub struct SentSms {
+    pub to: String,
+    pub encoding: &'static str,
+    pub parts: usize,
+    /// The network's message reference per part, when the modem reports it.
+    pub message_refs: Vec<Option<u32>>,
+}
+
+/// A concatenation reference that differs between messages sent close together.
+fn message_reference() -> u8 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| (d.subsec_nanos() ^ d.as_secs() as u32) as u8)
 }
 
 /// Owns the serial port and runs one AT sequence at a time.
@@ -85,6 +103,35 @@ impl ModemExecutor {
             check_generic_error(&resp)?;
         }
         Ok(slots)
+    }
+
+    /// Send `text` to `to`, split into parts if long. Each part is submitted
+    /// on its own; if one fails, the error says how many already went out.
+    pub fn send_sms(&mut self, to: &str, text: &str) -> Result<SentSms, ApiError> {
+        let submit =
+            pdu::encode_submit(to, text, message_reference()).map_err(ApiError::bad_request)?;
+        let total = submit.parts.len();
+        let mut message_refs = Vec::new();
+        for (i, part) in submit.parts.iter().enumerate() {
+            let outcome = serial::submit_pdu(&mut self.port, part.tpdu_len, &part.hex)
+                .map_err(ApiError::modem)
+                .and_then(|resp| {
+                    check_generic_error(&resp)?;
+                    Ok(resp)
+                });
+            match outcome {
+                Ok(resp) => message_refs.push(error_code(&resp, "+CMGS:")),
+                Err(e) if i == 0 => return Err(e),
+                Err(e) => {
+                    return Err(ApiError::modem(format!(
+                        "part {} of {total} failed after {i} part(s) were sent: {}",
+                        i + 1,
+                        e.message
+                    )))
+                }
+            }
+        }
+        Ok(SentSms { to: submit.to, encoding: submit.encoding, parts: total, message_refs })
     }
 
     fn command(&mut self, cmd: &str) -> Result<String, ApiError> {

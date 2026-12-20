@@ -70,6 +70,8 @@ pub enum RequestBody {
         pin: Option<String>,
     },
     Reconnect,
+    /// Send an SMS from the SIM. Admin only.
+    SendSms { to: String, text: String },
     /// Connectivity probe. Optionally targets a port without committing it to
     /// config, so candidate interfaces can be tried before `set_config`.
     Check {
@@ -91,6 +93,7 @@ impl RequestBody {
             RequestBody::SetConfig { .. } => "set_config",
             RequestBody::Reconnect => "reconnect",
             RequestBody::Check { .. } => "check",
+            RequestBody::SendSms { .. } => "send_sms",
         }
     }
 }

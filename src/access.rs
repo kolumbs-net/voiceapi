@@ -138,6 +138,8 @@ mod tests {
         assert!(!allowed("delete_sms", &user(Role::Reader)));
         assert!(!allowed("set_config", &user(Role::Reader)));
         assert!(allowed("set_config", &user(Role::Admin)));
+        assert!(!allowed("send_sms", &user(Role::Reader)));
+        assert!(allowed("send_sms", &user(Role::Admin)));
         assert!(!allowed("anything_new", &user(Role::Reader)));
     }
 

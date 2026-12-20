@@ -15,6 +15,8 @@ struct Tool {
     schema: fn() -> Value,
     read_only: bool,
     destructive: bool,
+    /// Reaches outside voiceapi (the phone network, another person).
+    open_world: bool,
 }
 
 fn no_args() -> Value {
@@ -37,6 +39,7 @@ const TOOLS: &[Tool] = &[
         schema: no_args,
         read_only: true,
         destructive: false,
+        open_world: false,
     },
     Tool {
         name: "list_sms",
@@ -44,6 +47,7 @@ const TOOLS: &[Tool] = &[
         schema: no_args,
         read_only: true,
         destructive: false,
+        open_world: false,
     },
     Tool {
         name: "read_sms",
@@ -51,6 +55,7 @@ const TOOLS: &[Tool] = &[
         schema: index_arg,
         read_only: false,
         destructive: false,
+        open_world: false,
     },
     Tool {
         name: "delete_sms",
@@ -58,6 +63,7 @@ const TOOLS: &[Tool] = &[
         schema: index_arg,
         read_only: false,
         destructive: true,
+        open_world: false,
     },
     Tool {
         name: "list_errors",
@@ -69,6 +75,7 @@ const TOOLS: &[Tool] = &[
         }),
         read_only: true,
         destructive: false,
+        open_world: false,
     },
     Tool {
         name: "get_config",
@@ -76,6 +83,7 @@ const TOOLS: &[Tool] = &[
         schema: no_args,
         read_only: true,
         destructive: false,
+        open_world: false,
     },
     Tool {
         name: "set_config",
@@ -90,6 +98,7 @@ const TOOLS: &[Tool] = &[
         }),
         read_only: false,
         destructive: false,
+        open_world: false,
     },
     Tool {
         name: "reconnect",
@@ -97,6 +106,7 @@ const TOOLS: &[Tool] = &[
         schema: no_args,
         read_only: false,
         destructive: false,
+        open_world: false,
     },
     Tool {
         name: "check",
@@ -108,6 +118,23 @@ const TOOLS: &[Tool] = &[
         }),
         read_only: true,
         destructive: false,
+        open_world: false,
+    },
+    Tool {
+        name: "send_sms",
+        description: "Send an SMS from the SIM to a phone number. It goes out in the SIM owner's name and costs money, and cannot be recalled: before calling, show the user the exact number and text and get their explicit yes. Number: + and country code, e.g. +37120000001. Long text is split into parts (each billed; at most 6); characters outside the GSM alphabet (e.g. emoji, ŗ) make it UCS2 with 70 characters per part.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "to": { "type": "string", "description": "Recipient, + and country code, e.g. +37120000001" },
+                "text": { "type": "string", "minLength": 1, "description": "The message text" }
+            },
+            "required": ["to", "text"],
+            "additionalProperties": false
+        }),
+        read_only: false,
+        destructive: false,
+        open_world: true,
     },
 ];
 
@@ -137,7 +164,7 @@ pub fn handle(msg: &Value, caller: &Caller, dispatch: impl FnOnce(&str) -> Value
                     "protocolVersion": version,
                     "capabilities": { "tools": {} },
                     "serverInfo": { "name": "voiceapi", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": "SMS messages on the SIM of a GSM modem. Start with list_sms; if it fails, health and list_errors explain why.",
+                    "instructions": "SMS messages on the SIM of a GSM modem. Start with list_sms; if it fails, health and list_errors explain why. send_sms sends in the SIM owner's name: confirm number and text with the user first.",
                 }),
             )
         }
@@ -154,7 +181,7 @@ pub fn handle(msg: &Value, caller: &Caller, dispatch: impl FnOnce(&str) -> Value
                         "annotations": {
                             "readOnlyHint": t.read_only,
                             "destructiveHint": t.destructive,
-                            "openWorldHint": false,
+                            "openWorldHint": t.open_world,
                         },
                     })
                 })
@@ -240,6 +267,16 @@ mod tests {
         assert_eq!(names(&reader()), ["health", "list_sms", "read_sms"]);
         let admin = Caller::User { email: "a@example.com".into(), role: Role::Admin };
         assert_eq!(names(&admin).len(), TOOLS.len());
+        assert!(names(&admin).contains(&"send_sms".to_string()));
+    }
+
+    #[test]
+    fn send_sms_is_marked_open_world() {
+        let admin = Caller::User { email: "a@example.com".into(), role: Role::Admin };
+        let r = handle(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}), &admin, |_| unreachable!()).unwrap();
+        let tool = r["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "send_sms").unwrap().clone();
+        assert_eq!(tool["annotations"]["openWorldHint"], true);
+        assert_eq!(tool["inputSchema"]["required"], json!(["to", "text"]));
     }
 
     #[test]
