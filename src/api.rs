@@ -40,13 +40,13 @@ impl ApiError {
     }
 }
 
-/// Default and ceiling for `list_errors`, so a client cannot ask the service to
-/// serialize an unbounded table.
-const DEFAULT_ERROR_LIMIT: u32 = 20;
-pub const MAX_ERROR_LIMIT: u32 = 200;
+/// Default and ceiling for `list_log`, so a client cannot ask the service to
+/// serialize an unbounded table. One sent SMS part is about six rows.
+const DEFAULT_LOG_LIMIT: u32 = 100;
+pub const MAX_LOG_LIMIT: u32 = 500;
 
-fn default_error_limit() -> u32 {
-    DEFAULT_ERROR_LIMIT
+fn default_log_limit() -> u32 {
+    DEFAULT_LOG_LIMIT
 }
 
 /// The closed set of operations. `op` is the discriminant; unknown values fail
@@ -58,8 +58,13 @@ pub enum RequestBody {
     ReadSms { index: u32 },
     DeleteSms { index: u32 },
     Health,
-    ListErrors {
-        #[serde(default = "default_error_limit")]
+    /// Errors and what went over the serial line (masked). Admin only.
+    ListLog {
+        #[serde(default)]
+        errors_only: bool,
+        #[serde(default)]
+        req_rowid: Option<i64>,
+        #[serde(default = "default_log_limit")]
         limit: u32,
     },
     GetConfig,
@@ -88,7 +93,7 @@ impl RequestBody {
             RequestBody::ReadSms { .. } => "read_sms",
             RequestBody::DeleteSms { .. } => "delete_sms",
             RequestBody::Health => "health",
-            RequestBody::ListErrors { .. } => "list_errors",
+            RequestBody::ListLog { .. } => "list_log",
             RequestBody::GetConfig => "get_config",
             RequestBody::SetConfig { .. } => "set_config",
             RequestBody::Reconnect => "reconnect",

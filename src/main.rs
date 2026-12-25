@@ -326,24 +326,24 @@ fn process_message(text: &str, peer: &str, ctx: &Ctx, caller: &Caller) -> Value 
         }),
         RequestBody::Health => Ok(health_value(status)),
         RequestBody::ListSms => {
-            run_modem(exec, |ex| ex.list_sms().map(|m| json!({ "messages": m })))
+            run_modem(ctx, rowid, |ex| ex.list_sms().map(|m| json!({ "messages": m })))
         }
         RequestBody::ReadSms { index } => {
-            run_modem(exec, |ex| ex.read_sms(index).map(|m| json!({ "message": m })))
+            run_modem(ctx, rowid, |ex| ex.read_sms(index).map(|m| json!({ "message": m })))
         }
         RequestBody::SendSms { to, text } => {
-            run_modem(exec, |ex| ex.send_sms(&to, &text).map(|sent| json!({ "sent": sent })))
+            run_modem(ctx, rowid, |ex| ex.send_sms(&to, &text).map(|sent| json!({ "sent": sent })))
         }
         RequestBody::DeleteSms { index } => {
-            run_modem(exec, |ex| ex.delete_sms(index).map(|deleted| json!({ "deleted": deleted })))
+            run_modem(ctx, rowid, |ex| ex.delete_sms(index).map(|deleted| json!({ "deleted": deleted })))
         }
         // Pure database read: no modem executor, so it still answers while the
         // modem is not_ready — which is exactly when it is needed.
-        RequestBody::ListErrors { limit } => store
+        RequestBody::ListLog { errors_only, req_rowid, limit } => store
             .lock()
             .unwrap()
-            .recent_errors(limit.min(api::MAX_ERROR_LIMIT))
-            .map(|errors| json!({ "errors": errors }))
+            .log(errors_only, req_rowid, limit.min(api::MAX_LOG_LIMIT))
+            .map(|log| json!({ "log": log }))
             .map_err(ApiError::storage),
         RequestBody::GetConfig => config_json(&store.lock().unwrap()),
         // One lock for both the write and the read-back: std::sync::Mutex is not
@@ -356,7 +356,7 @@ fn process_message(text: &str, peer: &str, ctx: &Ctx, caller: &Caller) -> Value 
         }
         // Asynchronous: bring-up can take ~50s, and this connection is the only
         // one served, so the client polls `health` instead of blocking here.
-        RequestBody::Check { at_port } => check_modem(store, exec, at_port),
+        RequestBody::Check { at_port } => check_modem(ctx, rowid, at_port),
         RequestBody::Reconnect => {
             if spawn_bring_up(
                 store.clone(),
@@ -398,15 +398,22 @@ fn process_message(text: &str, peer: &str, ctx: &Ctx, caller: &Caller) -> Value 
 }
 
 /// Lock the executor and run a modem op, or fail with `modem_not_ready`.
-fn run_modem<F>(exec: &SharedExec, f: F) -> Result<Value, ApiError>
+/// What went over the serial line is stored with the request, also on failure.
+fn run_modem<F>(ctx: &Ctx, rowid: Option<i64>, f: F) -> Result<Value, ApiError>
 where
     F: FnOnce(&mut ModemExecutor) -> Result<Value, ApiError>,
 {
-    let mut guard = exec.lock().unwrap();
-    match guard.as_mut() {
-        Some(ex) => f(ex),
-        None => Err(ApiError::modem_not_ready()),
+    let mut guard = ctx.exec.lock().unwrap();
+    let Some(ex) = guard.as_mut() else {
+        return Err(ApiError::modem_not_ready());
+    };
+    let result = f(ex);
+    let log = ex.take_log();
+    drop(guard);
+    if let Ok(mut s) = ctx.store.lock() {
+        let _ = s.record_line_events(&log, rowid);
     }
+    result
 }
 
 /// Connectivity probe: send a fixed `AT` and report the reply. The command is not
@@ -417,19 +424,20 @@ where
 /// is up the existing handle is reused, since `serialport` holds an exclusive
 /// flock and the device cannot be opened twice.
 fn check_modem(
-    store: &SharedStore,
-    exec: &SharedExec,
+    ctx: &Ctx,
+    rowid: Option<i64>,
     at_port: Option<String>,
 ) -> Result<Value, ApiError> {
     let port_name = match at_port {
         Some(p) => p,
         None => {
-            if let Some(ex) = exec.lock().unwrap().as_mut() {
-                let reply = ex.check()?;
-                let port = ex.port_name().to_string();
-                return Ok(json!({ "check": { "port": port, "reply": reply } }));
+            if ctx.exec.lock().unwrap().is_some() {
+                return run_modem(ctx, rowid, |ex| {
+                    let reply = ex.check()?;
+                    Ok(json!({ "check": { "port": ex.port_name(), "reply": reply } }))
+                });
             }
-            store
+            ctx.store
                 .lock()
                 .unwrap()
                 .get_config()
@@ -457,7 +465,7 @@ fn config_json(s: &Store) -> Result<Value, ApiError> {
     }))
 }
 
-/// Liveness only: is the modem ready. Diagnostic detail lives in `list_errors`.
+/// Liveness only: is the modem ready. Diagnostic detail lives in `list_log`.
 fn health_value(status: &SharedStatus) -> Value {
     let st = status.lock().unwrap();
     json!({
