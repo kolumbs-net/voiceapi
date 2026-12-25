@@ -22,8 +22,103 @@ pub const AT_PROBE_TIMEOUT_MS: u64 = 3_000;
 /// How long to wait after sending a PIN before re-checking CPIN state.
 const PIN_SETTLE_MS: u64 = 3_000;
 
-/// A concrete, owned serial handle.
-pub type Port = Box<dyn SerialPort>;
+/// The modem's serial line, with a masked record of what went over it.
+pub struct Port {
+    io: Box<dyn SerialPort>,
+    log: Vec<LineEvent>,
+}
+
+/// One write to the modem, or the bytes one read returned.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LineEvent {
+    pub ts: String,
+    /// `sent`, `received`, or `dropped` (unread input discarded before a command).
+    pub direction: &'static str,
+    pub text: String,
+}
+
+/// Events kept until they are stored; bring-up fills it before any request does.
+const MAX_PENDING_EVENTS: usize = 1_000;
+
+impl Port {
+    fn new(io: Box<dyn SerialPort>) -> Self {
+        Self { io, log: Vec::new() }
+    }
+
+    /// Hand over the events recorded since the last call.
+    pub fn take_log(&mut self) -> Vec<LineEvent> {
+        std::mem::take(&mut self.log)
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.record("sent", &[(now(), bytes.to_vec())]);
+        self.io.write_all(bytes).map_err(|e| e.to_string())
+    }
+
+    /// Record chunks that belong together: they are masked as one text, since a
+    /// PDU may be spread over several reads, but kept apart as they arrived.
+    fn record(&mut self, direction: &'static str, chunks: &[(String, Vec<u8>)]) {
+        let masked = mask(&chunks.iter().flat_map(|(_, b)| b.iter().copied()).collect::<Vec<u8>>());
+        let mut from = 0;
+        for (ts, bytes) in chunks {
+            let part = &masked[from..from + bytes.len()];
+            from += bytes.len();
+            if self.log.len() < MAX_PENDING_EVENTS {
+                let text = shorten_masks(&String::from_utf8_lossy(part));
+                self.log.push(LineEvent { ts: ts.clone(), direction, text });
+            }
+        }
+    }
+}
+
+fn now() -> String {
+    chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, false)
+}
+
+const MASK: char = '\u{1}';
+/// Hex runs from this length on are PDUs (recipient or sender, and text).
+const MIN_PDU_DIGITS: usize = 16;
+
+/// Overwrite PDUs, the SIM PIN and quoted fields (names, numbers), keeping length.
+fn mask(raw: &[u8]) -> Vec<u8> {
+    let mut out = raw.to_vec();
+    let mut run = 0;
+    for i in 0..=raw.len() {
+        if raw.get(i).is_some_and(u8::is_ascii_hexdigit) {
+            run += 1;
+        } else {
+            if run >= MIN_PDU_DIGITS {
+                out[i - run..i].fill(MASK as u8);
+            }
+            run = 0;
+        }
+    }
+    let (mut quoted, mut pin) = (false, false);
+    for i in 0..raw.len() {
+        match raw[i] {
+            b'\r' | b'\n' => (quoted, pin) = (false, false),
+            b'"' => quoted = !quoted,
+            _ if quoted || pin => out[i] = MASK as u8,
+            b'=' if raw[..i].ends_with(b"+CPIN") => pin = true,
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Write each masked stretch as its length: `<masked 310>`.
+fn shorten_masks(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(MASK) {
+        let tail = &rest[start..];
+        let len = tail.find(|c| c != MASK).unwrap_or(tail.len());
+        out += &rest[..start];
+        out += &format!("<masked {len}>");
+        rest = &tail[len..];
+    }
+    out + rest
+}
 
 /// Emit a fatal-level line to stderr. Used *only* for startup failures that
 /// cannot be recorded in SQLite (the DB or listener itself could not be opened).
@@ -42,6 +137,7 @@ fn open_port_raw(port_name: &str) -> Result<Port, String> {
     serialport::new(port_name, BAUD_RATE)
         .timeout(Duration::from_millis(200))
         .open()
+        .map(Port::new)
         .map_err(|e| format!("failed to open {port_name}: {e}"))
 }
 
@@ -124,30 +220,48 @@ fn read_until(
 ) -> Result<String, String> {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let mut response = String::new();
+    let mut chunks = Vec::new();
     let mut buf = [0u8; 256];
-    loop {
+    let outcome = loop {
         if Instant::now() >= deadline {
-            return Err(response);
+            break Err(response);
         }
-        match port.read(&mut buf) {
+        match port.io.read(&mut buf) {
             Ok(n) if n > 0 => {
+                chunks.push((now(), buf[..n].to_vec()));
                 response.push_str(&String::from_utf8_lossy(&buf[..n]));
                 if done(&response) {
-                    return Ok(response);
+                    break Ok(response);
                 }
             }
             // read() returned 0 bytes or timed out while waiting — sleep briefly
             // to avoid busy-spinning.
             _ => thread::sleep(Duration::from_millis(50)),
         }
-    }
+    };
+    port.record("received", &chunks);
+    outcome
 }
+
+/// How much unread input is recorded before the rest is dropped unseen.
+const MAX_LATE_BYTES: usize = 4_096;
 
 /// Start a command on a clean line: an answer that came after its own command
 /// had timed out must not be taken for the answer to this one.
 fn write_command(port: &mut Port, command: &str) -> Result<(), String> {
-    port.clear(ClearBuffer::Input).map_err(|e| e.to_string())?;
-    port.write_all(command.as_bytes()).map_err(|e| e.to_string())
+    let mut late = Vec::new();
+    let mut buf = [0u8; 256];
+    while late.len() < MAX_LATE_BYTES && port.io.bytes_to_read().is_ok_and(|n| n > 0) {
+        match port.io.read(&mut buf) {
+            Ok(n) if n > 0 => late.extend_from_slice(&buf[..n]),
+            _ => break,
+        }
+    }
+    if !late.is_empty() {
+        port.record("dropped", &[(now(), late)]);
+    }
+    port.io.clear(ClearBuffer::Input).map_err(|e| e.to_string())?;
+    port.write(command.as_bytes())
 }
 
 /// Send `command` (without terminator) and collect the full response up to the
@@ -185,12 +299,12 @@ fn submit_pdu_within(
         Ok(r) if r.contains('>') => {}
         Ok(r) => return Ok(r), // an error code instead of the prompt
         Err(_) => {
-            let _ = port.write_all(b"\x1b");
+            let _ = port.write(b"\x1b");
             return Err("timeout waiting for the > prompt".to_string());
         }
     }
-    port.write_all(hex.as_bytes()).map_err(|e| e.to_string())?;
-    port.write_all(b"\x1a").map_err(|e| e.to_string())?;
+    port.write(hex.as_bytes())?;
+    port.write(b"\x1a")?;
     read_until(port, timeout_ms, is_submit_result).map_err(|heard| {
         format!(
             "timeout waiting for the network to accept the SMS, which may still be delivered ({})",
@@ -264,7 +378,7 @@ mod tests {
         let (mut modem, mut port) = TTYPort::pair().expect("pty pair");
         modem.set_timeout(Duration::from_secs(5)).unwrap();
         port.set_timeout(Duration::from_millis(200)).unwrap();
-        (Box::new(port), modem)
+        (Port::new(Box::new(port)), modem)
     }
 
     /// Consume what voiceapi writes, up to and including `end`.
@@ -301,6 +415,56 @@ mod tests {
         t.join().unwrap();
         assert!(err.contains("+CREG: 2 | OK"), "{err}");
         assert!(!err.contains("0011"), "{err}");
+    }
+
+    fn received(port: &mut Port, direction: &str) -> Vec<String> {
+        port.take_log().into_iter().filter(|e| e.direction == direction).map(|e| e.text).collect()
+    }
+
+    #[test]
+    fn the_record_keeps_the_answer_and_hides_the_message() {
+        const PDU: &str = "0011000B917321000000F10000AA04F3B29B0E";
+        let (mut port, modem) = fake_modem();
+        let t = answer_submit(
+            modem,
+            "0011000B917321000000F10000AA04F3B29B0E\r\n+CMGS: 5\r\n\r\nOK\r\n\r\n+CREG: 1\r\n",
+        );
+        submit_pdu_within(&mut port, 18, PDU, 1_500).expect("accepted");
+        t.join().unwrap();
+        let log = port.take_log();
+        let sent: Vec<&str> =
+            log.iter().filter(|e| e.direction == "sent").map(|e| e.text.as_str()).collect();
+        assert_eq!(sent, ["AT+CMGS=18\r", "<masked 38>", "\u{1a}"]);
+        let heard: String =
+            log.iter().filter(|e| e.direction == "received").map(|e| e.text.as_str()).collect();
+        assert!(heard.ends_with("+CMGS: 5\r\n\r\nOK\r\n\r\n+CREG: 1\r\n"), "{heard:?}");
+        assert!(!heard.contains("7321"), "{heard:?}");
+        assert!(port.take_log().is_empty());
+    }
+
+    #[test]
+    fn the_record_shows_an_answer_that_came_late() {
+        let (mut port, mut modem) = fake_modem();
+        modem.write_all(b"\r\n+CMGS: 5\r\n\r\nOK\r\n").unwrap();
+        thread::sleep(Duration::from_millis(100));
+        let _ = send_at_command(&mut port, "AT", 100);
+        assert_eq!(received(&mut port, "dropped"), ["\r\n+CMGS: 5\r\n\r\nOK\r\n"]);
+    }
+
+    #[test]
+    fn a_pdu_spread_over_reads_is_masked_in_each() {
+        let (mut port, _modem) = fake_modem();
+        let chunk = |b: &[u8]| (String::new(), b.to_vec());
+        port.record("received", &[chunk(b"> 0011000B9173210000"), chunk(b"00F1\r\nOK\r\n")]);
+        assert_eq!(received(&mut port, "received"), ["> <masked 18>", "<masked 4>\r\nOK\r\n"]);
+    }
+
+    #[test]
+    fn masks_the_pin_and_quoted_fields() {
+        let masked = |s: &str| shorten_masks(&String::from_utf8(mask(s.as_bytes())).unwrap());
+        assert_eq!(masked("AT+CPIN=1234\r\n+CPIN: READY\r\n"), "AT+CPIN=<masked 4>\r\n+CPIN: READY\r\n");
+        assert_eq!(masked("+CMGL: 1,1,\"Jo\",30\r\n"), "+CMGL: 1,1,\"<masked 2>\",30\r\n");
+        assert_eq!(masked("+CLIP: \"+371\"\r\nOK"), "+CLIP: \"<masked 4>\"\r\nOK");
     }
 
     #[test]

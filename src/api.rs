@@ -45,6 +45,14 @@ impl ApiError {
 const DEFAULT_ERROR_LIMIT: u32 = 20;
 pub const MAX_ERROR_LIMIT: u32 = 200;
 
+/// Default and ceiling for `modem_log`; one SMS part is about six rows.
+const DEFAULT_MODEM_LOG_LIMIT: u32 = 100;
+pub const MAX_MODEM_LOG_LIMIT: u32 = 500;
+
+fn default_modem_log_limit() -> u32 {
+    DEFAULT_MODEM_LOG_LIMIT
+}
+
 fn default_error_limit() -> u32 {
     DEFAULT_ERROR_LIMIT
 }
@@ -61,6 +69,13 @@ pub enum RequestBody {
     ListErrors {
         #[serde(default = "default_error_limit")]
         limit: u32,
+    },
+    /// What went over the serial line, masked. Admin only.
+    ModemLog {
+        #[serde(default = "default_modem_log_limit")]
+        limit: u32,
+        #[serde(default)]
+        req_rowid: Option<i64>,
     },
     GetConfig,
     SetConfig {
@@ -89,6 +104,7 @@ impl RequestBody {
             RequestBody::DeleteSms { .. } => "delete_sms",
             RequestBody::Health => "health",
             RequestBody::ListErrors { .. } => "list_errors",
+            RequestBody::ModemLog { .. } => "modem_log",
             RequestBody::GetConfig => "get_config",
             RequestBody::SetConfig { .. } => "set_config",
             RequestBody::Reconnect => "reconnect",

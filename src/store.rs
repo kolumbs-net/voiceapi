@@ -1,6 +1,7 @@
 //! SQLite persistence — the single source of truth for all requests and errors.
 //! Uses the bundled SQLite (no system libsqlite3 dependency).
 
+use crate::serial::LineEvent;
 use rusqlite::{params, Connection};
 use serde::Serialize;
 use std::os::unix::fs::PermissionsExt;
@@ -16,6 +17,19 @@ pub struct ErrorRow {
     pub message: String,
     pub req_rowid: Option<i64>,
 }
+
+/// One row of the modem log: a write to the serial line, or one read from it.
+#[derive(Serialize, Debug, PartialEq)]
+pub struct ModemLogRow {
+    pub rowid: i64,
+    pub ts: String,
+    pub direction: String,
+    pub text: String,
+    pub req_rowid: Option<i64>,
+}
+
+/// The modem log keeps this many of its newest rows.
+const MODEM_LOG_ROWS: i64 = 5_000;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS requests (
@@ -37,6 +51,13 @@ CREATE TABLE IF NOT EXISTS errors (
   severity  TEXT NOT NULL,
   context   TEXT,
   message   TEXT NOT NULL,
+  req_rowid INTEGER REFERENCES requests(rowid)
+);
+CREATE TABLE IF NOT EXISTS modem_log (
+  rowid     INTEGER PRIMARY KEY,
+  ts        TEXT NOT NULL,
+  direction TEXT NOT NULL,
+  text      TEXT NOT NULL,
   req_rowid INTEGER REFERENCES requests(rowid)
 );
 CREATE TABLE IF NOT EXISTS config (
@@ -188,5 +209,71 @@ impl Store {
             })
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    /// Store what went over the serial line during a request, dropping the oldest rows.
+    pub fn record_modem_log(
+        &mut self,
+        events: &[LineEvent],
+        req_rowid: Option<i64>,
+    ) -> Result<(), String> {
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        for e in events {
+            tx.execute(
+                "INSERT INTO modem_log (ts, direction, text, req_rowid) VALUES (?1, ?2, ?3, ?4)",
+                params![e.ts, e.direction, e.text, req_rowid],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.execute(
+            "DELETE FROM modem_log WHERE rowid <= (SELECT MAX(rowid) FROM modem_log) - ?1",
+            params![MODEM_LOG_ROWS],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    /// The newest rows of the modem log, oldest first, optionally of one request.
+    pub fn modem_log(&self, limit: u32, req_rowid: Option<i64>) -> Result<Vec<ModemLogRow>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT rowid, ts, direction, text, req_rowid FROM modem_log
+                 WHERE ?2 IS NULL OR req_rowid = ?2 ORDER BY rowid DESC LIMIT ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![limit, req_rowid], |r| {
+                Ok(ModemLogRow {
+                    rowid: r.get(0)?,
+                    ts: r.get(1)?,
+                    direction: r.get(2)?,
+                    text: r.get(3)?,
+                    req_rowid: r.get(4)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut rows = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+        rows.reverse();
+        Ok(rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modem_log_is_read_back_in_order_and_by_request() {
+        let mut s = Store { conn: Connection::open_in_memory().unwrap() };
+        s.conn.execute_batch(SCHEMA).unwrap();
+        let event = |text: &str| LineEvent { ts: "t".into(), direction: "sent", text: text.into() };
+        let first = s.insert_request("t", "", None, "check", "{}").unwrap();
+        let second = s.insert_request("t", "", None, "check", "{}").unwrap();
+        s.record_modem_log(&[event("a"), event("b")], Some(first)).unwrap();
+        s.record_modem_log(&[event("c")], Some(second)).unwrap();
+        let texts = |rows: Vec<ModemLogRow>| rows.into_iter().map(|r| r.text).collect::<Vec<_>>();
+        assert_eq!(texts(s.modem_log(2, None).unwrap()), ["b", "c"]);
+        assert_eq!(texts(s.modem_log(9, Some(first)).unwrap()), ["a", "b"]);
     }
 }

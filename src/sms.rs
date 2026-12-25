@@ -68,6 +68,11 @@ impl ModemExecutor {
         &self.port_name
     }
 
+    /// Hand over the record of the serial line since the last call.
+    pub fn take_log(&mut self) -> Vec<serial::LineEvent> {
+        self.port.take_log()
+    }
+
     /// Fixed `AT` connectivity probe over the already-open port.
     pub fn check(&mut self) -> Result<String, ApiError> {
         let resp = send_at_command(&mut self.port, "AT", serial::AT_PROBE_TIMEOUT_MS)

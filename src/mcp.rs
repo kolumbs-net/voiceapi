@@ -78,6 +78,21 @@ const TOOLS: &[Tool] = &[
         open_world: false,
     },
     Tool {
+        name: "modem_log",
+        description: "What went over the modem's serial line, oldest first, with millisecond times: each command sent, each chunk the modem answered, and answers that came too late (dropped). Message PDUs, numbers and the PIN are masked. Use it to see why an SMS failed: pass the req_rowid that list_errors gives.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "How many of the newest rows (default 100)" },
+                "req_rowid": { "type": "integer", "description": "Only the rows of this request" }
+            },
+            "additionalProperties": false
+        }),
+        read_only: true,
+        destructive: false,
+        open_world: false,
+    },
+    Tool {
         name: "get_config",
         description: "The modem configuration: AT port, and whether a SIM PIN is set (the PIN itself is never returned).",
         schema: no_args,

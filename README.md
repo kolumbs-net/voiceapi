@@ -30,6 +30,7 @@ Requests carry a client-chosen `id` echoed back on the response.
 | `{"id":3,"op":"delete_sms","index":5}` | `{"id":3,"ok":true,"deleted":[5]}` |
 | `{"id":4,"op":"health"}` | `{"id":4,"ok":true,"status":{modem,sim,started_at,uptime_s}}` |
 | `{"id":5,"op":"list_errors","limit":20}` | `{"id":5,"ok":true,"errors":[{rowid,ts,severity,context,message,req_rowid}]}` |
+| `{"id":5,"op":"modem_log","req_rowid":31}` | `{"id":5,"ok":true,"log":[{rowid,ts,direction,text,req_rowid}]}` |
 | `{"id":6,"op":"get_config"}` | `{"id":6,"ok":true,"config":{"at_port":"/dev/ttyUSB2","pin_set":true}}` |
 | `{"id":7,"op":"set_config","at_port":"...","pin":"1234"}` | same shape as `get_config` |
 | `{"id":8,"op":"reconnect"}` | `{"id":8,"ok":true,"status":{...}}` |
@@ -64,6 +65,14 @@ later part fails, the error says how many were already sent.
 `list_sms` leaves read status alone where the modem allows it
 (`AT+CMGL=4,1`); `read_sms` marks the message read. Timestamps are the service
 centre's, in RFC 3339 with the sender's network offset.
+
+### Modem log
+
+`modem_log` shows what went over the serial line, for finding out why a modem
+operation failed: every write (`sent`), every read as one chunk (`received`), and
+input discarded before a command because it came too late (`dropped`), with
+millisecond times. Take `req_rowid` from `list_errors`. PDUs (numbers and text), quoted
+fields and the PIN are masked before anything is stored. The newest 5,000 rows are kept.
 
 ## Configuration (environment)
 
@@ -143,7 +152,7 @@ expiry, and audience, which must be voiceapi's MCP URL
 
 `POST <VOICEAPI_PUBLIC_URL>/mcp`, MCP Streamable HTTP with JSON responses. The
 tools are the operations above (`health`, `list_sms`, `read_sms`,
-`delete_sms`, `list_errors`, `get_config`, `set_config`, `reconnect`,
+`delete_sms`, `list_errors`, `modem_log`, `get_config`, `set_config`, `reconnect`,
 `check`, `send_sms`); a caller sees only the tools their role may use. Calls go through the
 same dispatch and audit log as the WebSocket API. They are not subject to the
 single-client rule; modem access is serialized either way.
