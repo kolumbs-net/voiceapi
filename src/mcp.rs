@@ -66,25 +66,14 @@ const TOOLS: &[Tool] = &[
         open_world: false,
     },
     Tool {
-        name: "list_errors",
-        description: "Recent errors, newest first: modem bring-up failures and failed requests. Use when health reports the modem not ready.",
-        schema: || json!({
-            "type": "object",
-            "properties": { "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "How many (default 20)" } },
-            "additionalProperties": false
-        }),
-        read_only: true,
-        destructive: false,
-        open_world: false,
-    },
-    Tool {
-        name: "modem_log",
-        description: "What went over the modem's serial line, oldest first, with millisecond times: each command sent, each chunk the modem answered, and answers that came too late (dropped). Message PDUs, numbers and the PIN are masked. Use it to see why an SMS failed: pass the req_rowid that list_errors gives.",
+        name: "list_log",
+        description: "The service log, in the order things happened: errors (modem bring-up failures, failed requests) and what went over the modem's serial line, with millisecond times: each command sent and each chunk received. Message PDUs, numbers and the PIN are masked. Start with errors_only, e.g. when health reports the modem not ready; then pass an error's req_rowid to see what the modem said during that request.",
         schema: || json!({
             "type": "object",
             "properties": {
-                "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "How many of the newest rows (default 100)" },
-                "req_rowid": { "type": "integer", "description": "Only the rows of this request" }
+                "errors_only": { "type": "boolean", "description": "Leave out the serial line (default false)" },
+                "req_rowid": { "type": "integer", "description": "Only the rows of this request" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "How many of the newest rows (default 100)" }
             },
             "additionalProperties": false
         }),
@@ -179,7 +168,7 @@ pub fn handle(msg: &Value, caller: &Caller, dispatch: impl FnOnce(&str) -> Value
                     "protocolVersion": version,
                     "capabilities": { "tools": {} },
                     "serverInfo": { "name": "voiceapi", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": "SMS messages on the SIM of a GSM modem. Start with list_sms; if it fails, health and list_errors explain why. send_sms sends in the SIM owner's name: confirm number and text with the user first.",
+                    "instructions": "SMS messages on the SIM of a GSM modem. Start with list_sms; if it fails, health and list_log explain why. send_sms sends in the SIM owner's name: confirm number and text with the user first.",
                 }),
             )
         }

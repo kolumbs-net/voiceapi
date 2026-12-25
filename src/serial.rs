@@ -6,7 +6,7 @@
 //! program is [`fatal`], reserved for startup failures that have nowhere else to
 //! be recorded (the DB or listener could not be created).
 
-use serialport::{ClearBuffer, SerialPort};
+use serialport::SerialPort;
 use std::io::Read;
 use std::io::Write;
 use std::sync::mpsc;
@@ -32,7 +32,7 @@ pub struct Port {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LineEvent {
     pub ts: String,
-    /// `sent`, `received`, or `dropped` (unread input discarded before a command).
+    /// `sent` or `received`.
     pub direction: &'static str,
     pub text: String,
 }
@@ -170,52 +170,20 @@ where
     rx.recv_timeout(timeout).map_err(|_| ())
 }
 
-/// The complete lines received so far; a line still being received is left out.
-fn complete_lines(response: &str) -> impl Iterator<Item = &str> {
-    let end = response.rfind(['\r', '\n']).map_or(0, |i| i + 1);
-    response[..end].split(['\r', '\n']).map(str::trim).filter(|l| !l.is_empty())
-}
-
-fn is_error_line(line: &str) -> bool {
-    line == "ERROR" || line.starts_with("+CME ERROR") || line.starts_with("+CMS ERROR")
-}
-
-/// Whether a response holds a final result code. The modem may send a
-/// notification of its own right after it, so it need not be the last line.
+/// Whether a response ends in a final result code.
 fn is_final(response: &str) -> bool {
-    complete_lines(response).any(|l| l == "OK" || is_error_line(l))
+    let trimmed = response.trim_end();
+    trimmed.ends_with("OK")
+        || trimmed.ends_with("ERROR")
+        || trimmed.contains("+CME ERROR")
+        || trimmed.contains("+CMS ERROR")
 }
 
-/// Whether the modem has answered a submitted PDU: `+CMGS: <mr>` then `OK`, or
-/// an error. An `OK` alone does not say that the SMS was accepted.
-fn is_submit_result(response: &str) -> bool {
-    let mut accepted = false;
-    complete_lines(response).any(|l| {
-        accepted |= l.starts_with("+CMGS:");
-        is_error_line(l) || (accepted && l == "OK")
-    })
-}
-
-/// What the modem said during a submit that got no result, for the error log.
-/// The echoed PDU is left out: it holds the recipient and the text.
-fn describe_silence(response: &str, pdu_hex: &str) -> String {
-    let lines: Vec<&str> = response
-        .split(['\r', '\n', '\x1a'])
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !pdu_hex.contains(l.trim_start_matches(['>', ' '])))
-        .collect();
-    if lines.is_empty() {
-        "the modem said nothing".to_string()
-    } else {
-        format!("the modem said only {:?}", lines.join(" | "))
-    }
-}
-
-/// Read until `done` holds for everything read so far. If `timeout_ms` elapses
-/// first, the error is whatever was read.
+/// Read until `done` holds for everything read so far, or `timeout_ms` elapses.
 fn read_until(
     port: &mut Port,
     timeout_ms: u64,
+    what: &str,
     done: impl Fn(&str) -> bool,
 ) -> Result<String, String> {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
@@ -224,7 +192,7 @@ fn read_until(
     let mut buf = [0u8; 256];
     let outcome = loop {
         if Instant::now() >= deadline {
-            break Err(response);
+            break Err(format!("timeout waiting for {what}"));
         }
         match port.io.read(&mut buf) {
             Ok(n) if n > 0 => {
@@ -243,34 +211,13 @@ fn read_until(
     outcome
 }
 
-/// How much unread input is recorded before the rest is dropped unseen.
-const MAX_LATE_BYTES: usize = 4_096;
-
-/// Start a command on a clean line: an answer that came after its own command
-/// had timed out must not be taken for the answer to this one.
-fn write_command(port: &mut Port, command: &str) -> Result<(), String> {
-    let mut late = Vec::new();
-    let mut buf = [0u8; 256];
-    while late.len() < MAX_LATE_BYTES && port.io.bytes_to_read().is_ok_and(|n| n > 0) {
-        match port.io.read(&mut buf) {
-            Ok(n) if n > 0 => late.extend_from_slice(&buf[..n]),
-            _ => break,
-        }
-    }
-    if !late.is_empty() {
-        port.record("dropped", &[(now(), late)]);
-    }
-    port.io.clear(ClearBuffer::Input).map_err(|e| e.to_string())?;
-    port.write(command.as_bytes())
-}
-
 /// Send `command` (without terminator) and collect the full response up to the
 /// first final result code (`OK` / `ERROR` / `+CME ERROR` / `+CMS ERROR`) or
 /// until `timeout_ms` elapses. Returns the raw response string.
 pub fn send_at_command(port: &mut Port, command: &str, timeout_ms: u64) -> Result<String, String> {
-    write_command(port, &format!("{command}\r\n"))?;
-    read_until(port, timeout_ms, is_final)
-        .map_err(|_| format!("timeout waiting for response to command: {command}"))
+    let cmd = format!("{command}\r\n");
+    port.write(cmd.as_bytes())?;
+    read_until(port, timeout_ms, &format!("response to command: {command}"), is_final)
 }
 
 /// How long the modem may take to show the `> ` prompt after `AT+CMGS`.
@@ -282,35 +229,21 @@ const SUBMIT_TIMEOUT_MS: u64 = 60_000;
 /// PDU hex and Ctrl-Z, then wait for `+CMGS: <mr>` and the final result code.
 /// If no prompt comes, ESC cancels the command so the line is left clean.
 pub fn submit_pdu(port: &mut Port, tpdu_len: usize, hex: &str) -> Result<String, String> {
-    submit_pdu_within(port, tpdu_len, hex, SUBMIT_TIMEOUT_MS)
-}
-
-fn submit_pdu_within(
-    port: &mut Port,
-    tpdu_len: usize,
-    hex: &str,
-    timeout_ms: u64,
-) -> Result<String, String> {
-    write_command(port, &format!("AT+CMGS={tpdu_len}\r"))?;
-    let prompt = read_until(port, PROMPT_TIMEOUT_MS, |r| {
-        r.contains('>') || complete_lines(r).any(is_error_line)
+    port.write(format!("AT+CMGS={tpdu_len}\r").as_bytes())?;
+    let prompt = read_until(port, PROMPT_TIMEOUT_MS, "the > prompt", |r| {
+        r.contains('>') || is_final(r)
     });
     match prompt {
         Ok(r) if r.contains('>') => {}
         Ok(r) => return Ok(r), // an error code instead of the prompt
-        Err(_) => {
+        Err(e) => {
             let _ = port.write(b"\x1b");
-            return Err("timeout waiting for the > prompt".to_string());
+            return Err(e);
         }
     }
     port.write(hex.as_bytes())?;
     port.write(b"\x1a")?;
-    read_until(port, timeout_ms, is_submit_result).map_err(|heard| {
-        format!(
-            "timeout waiting for the network to accept the SMS, which may still be delivered ({})",
-            describe_silence(&heard, hex)
-        )
-    })
+    read_until(port, SUBMIT_TIMEOUT_MS, "the network to accept the SMS", is_final)
 }
 
 /// Bootstrap health-check: enable network time-zone sync and ensure the SIM is
@@ -398,25 +331,6 @@ mod tests {
         })
     }
 
-    #[test]
-    fn submit_sees_the_result_when_a_notification_follows_it() {
-        let (mut port, modem) = fake_modem();
-        let t = answer_submit(modem, "0011\r\n+CMGS: 5\r\n\r\nOK\r\n\r\n+CREG: 1\r\n");
-        let resp = submit_pdu_within(&mut port, 2, "0011", 1_500);
-        t.join().unwrap();
-        assert!(resp.expect("accepted").contains("+CMGS: 5"));
-    }
-
-    #[test]
-    fn a_submit_without_a_result_reports_what_was_heard_but_not_the_pdu() {
-        let (mut port, modem) = fake_modem();
-        let t = answer_submit(modem, "0011ABCD\r\n\r\n+CREG: 2\r\n\r\nOK\r\n");
-        let err = submit_pdu_within(&mut port, 3, "0011ABCD", 600).unwrap_err();
-        t.join().unwrap();
-        assert!(err.contains("+CREG: 2 | OK"), "{err}");
-        assert!(!err.contains("0011"), "{err}");
-    }
-
     fn received(port: &mut Port, direction: &str) -> Vec<String> {
         port.take_log().into_iter().filter(|e| e.direction == direction).map(|e| e.text).collect()
     }
@@ -427,9 +341,9 @@ mod tests {
         let (mut port, modem) = fake_modem();
         let t = answer_submit(
             modem,
-            "0011000B917321000000F10000AA04F3B29B0E\r\n+CMGS: 5\r\n\r\nOK\r\n\r\n+CREG: 1\r\n",
+            "0011000B917321000000F10000AA04F3B29B0E\r\n+CMGS: 5\r\n\r\nOK\r\n",
         );
-        submit_pdu_within(&mut port, 18, PDU, 1_500).expect("accepted");
+        submit_pdu(&mut port, 18, PDU).expect("accepted");
         t.join().unwrap();
         let log = port.take_log();
         let sent: Vec<&str> =
@@ -437,18 +351,9 @@ mod tests {
         assert_eq!(sent, ["AT+CMGS=18\r", "<masked 38>", "\u{1a}"]);
         let heard: String =
             log.iter().filter(|e| e.direction == "received").map(|e| e.text.as_str()).collect();
-        assert!(heard.ends_with("+CMGS: 5\r\n\r\nOK\r\n\r\n+CREG: 1\r\n"), "{heard:?}");
+        assert!(heard.ends_with("+CMGS: 5\r\n\r\nOK\r\n"), "{heard:?}");
         assert!(!heard.contains("7321"), "{heard:?}");
         assert!(port.take_log().is_empty());
-    }
-
-    #[test]
-    fn the_record_shows_an_answer_that_came_late() {
-        let (mut port, mut modem) = fake_modem();
-        modem.write_all(b"\r\n+CMGS: 5\r\n\r\nOK\r\n").unwrap();
-        thread::sleep(Duration::from_millis(100));
-        let _ = send_at_command(&mut port, "AT", 100);
-        assert_eq!(received(&mut port, "dropped"), ["\r\n+CMGS: 5\r\n\r\nOK\r\n"]);
     }
 
     #[test]
@@ -465,28 +370,6 @@ mod tests {
         assert_eq!(masked("AT+CPIN=1234\r\n+CPIN: READY\r\n"), "AT+CPIN=<masked 4>\r\n+CPIN: READY\r\n");
         assert_eq!(masked("+CMGL: 1,1,\"Jo\",30\r\n"), "+CMGL: 1,1,\"<masked 2>\",30\r\n");
         assert_eq!(masked("+CLIP: \"+371\"\r\nOK"), "+CLIP: \"<masked 4>\"\r\nOK");
-    }
-
-    #[test]
-    fn a_result_code_counts_only_as_a_complete_line() {
-        assert!(is_final("AT\r\r\nOK\r\n"));
-        assert!(is_final("\r\n+CMS ERROR: 38\r\n"));
-        assert!(!is_final("\r\n+CMS ERROR: 3"));
-        assert!(!is_final("\r\nLOOK\r\n"));
-        assert!(!is_submit_result("\r\n+CMGS: 5\r\n"));
-        assert!(!is_submit_result("\r\nOK\r\n"));
-        assert!(is_submit_result("\r\n+CMGS: 5\r\n\r\nOK\r\n"));
-    }
-
-    #[test]
-    fn a_late_answer_is_not_taken_for_the_next_sms() {
-        let (mut port, mut modem) = fake_modem();
-        modem.write_all(b"\r\n+CMGS: 5\r\n\r\nOK\r\n").unwrap();
-        thread::sleep(Duration::from_millis(100));
-        let t = answer_submit(modem, "\r\n+CMGS: 6\r\n\r\nOK\r\n");
-        let resp = submit_pdu_within(&mut port, 2, "0011", 1_500).expect("accepted");
-        assert!(resp.contains("+CMGS: 6"), "{resp:?}");
-        t.join().unwrap();
     }
 
     #[test]

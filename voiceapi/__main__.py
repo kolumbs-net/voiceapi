@@ -8,7 +8,7 @@ Standard library only — no installs needed on the Pi.
     python3 -m voiceapi read_sms -d '{"index": 3}'
     python3 -m voiceapi set_config -d '{"at_port": "/dev/ttyUSB5"}'
     python3 -m voiceapi reconnect
-    python3 -m voiceapi list_errors -d '{"limit": 5}'
+    python3 -m voiceapi list_log -d '{"errors_only": true}'
 
 The operation name is passed through untouched, so this client never needs
 updating when the server gains an op; an unknown one just comes back as

@@ -29,8 +29,7 @@ Requests carry a client-chosen `id` echoed back on the response.
 | `{"id":2,"op":"read_sms","index":5}` | `{"id":2,"ok":true,"message":{...}}` |
 | `{"id":3,"op":"delete_sms","index":5}` | `{"id":3,"ok":true,"deleted":[5]}` |
 | `{"id":4,"op":"health"}` | `{"id":4,"ok":true,"status":{modem,sim,started_at,uptime_s}}` |
-| `{"id":5,"op":"list_errors","limit":20}` | `{"id":5,"ok":true,"errors":[{rowid,ts,severity,context,message,req_rowid}]}` |
-| `{"id":5,"op":"modem_log","req_rowid":31}` | `{"id":5,"ok":true,"log":[{rowid,ts,direction,text,req_rowid}]}` |
+| `{"id":5,"op":"list_log","errors_only":true}` | `{"id":5,"ok":true,"log":[{rowid,ts,severity,context,message,req_rowid}]}` |
 | `{"id":6,"op":"get_config"}` | `{"id":6,"ok":true,"config":{"at_port":"/dev/ttyUSB2","pin_set":true}}` |
 | `{"id":7,"op":"set_config","at_port":"...","pin":"1234"}` | same shape as `get_config` |
 | `{"id":8,"op":"reconnect"}` | `{"id":8,"ok":true,"status":{...}}` |
@@ -42,9 +41,16 @@ Errors: `{"id":N,"ok":false,"error":{"code":"...","message":"..."}}`
 `busy`, `already_connected`, `unauthorized`, `forbidden`).
 
 `health` answers one question — is the modem ready. When something is wrong,
-`list_errors` explains it: bring-up failures *and* failed requests (linked back to
-the request via `req_rowid`), newest first. `limit` defaults to 20, max 200. It is
-a plain database read, so it still answers while the modem is `not_ready`.
+`list_log` with `errors_only` explains it: bring-up failures *and* failed requests
+(linked back to the request via `req_rowid`). It is a plain database read, so it
+still answers while the modem is `not_ready`.
+
+Without `errors_only`, `list_log` also shows what went over the serial line, as
+severity `debug`: every write (`sent`) and every read as one chunk (`received`), with
+millisecond times. Pass an error's `req_rowid` to see what the modem said during that
+request. PDUs (numbers and text), quoted fields and the PIN are masked before anything
+is stored. Rows come in the order they happened; `limit` picks the newest and defaults
+to 100, max 500. The newest 5,000 serial line rows are kept, and every error.
 
 The modem runs in PDU mode (`AT+CMGF=0`) and voiceapi decodes each message
 itself: GSM 7-bit (with the extension table), 8-bit and UCS2 bodies, and
@@ -66,14 +72,6 @@ later part fails, the error says how many were already sent.
 (`AT+CMGL=4,1`); `read_sms` marks the message read. Timestamps are the service
 centre's, in RFC 3339 with the sender's network offset.
 
-### Modem log
-
-`modem_log` shows what went over the serial line, for finding out why a modem
-operation failed: every write (`sent`), every read as one chunk (`received`), and
-input discarded before a command because it came too late (`dropped`), with
-millisecond times. Take `req_rowid` from `list_errors`. PDUs (numbers and text), quoted
-fields and the PIN are masked before anything is stored. The newest 5,000 rows are kept.
-
 ## Configuration (environment)
 
 Only bootstrap settings are environment variables — they must exist before the
@@ -90,7 +88,7 @@ the API and persisted in the database.
 ### First run
 
 The service starts with no modem configuration and reports `modem: not_ready`
-(`list_errors` shows `AT port is not configured`). Configure it once:
+(`list_log` shows `AT port is not configured`). Configure it once:
 
 ```json
 {"id":1,"op":"set_config","at_port":"/dev/serial/by-id/...","pin":"1234"}
@@ -129,7 +127,7 @@ created with mode `0600`.
 Modem bring-up runs on a background thread, so the listener answers `health`
 immediately at startup. It is also non-fatal: `health` reports `modem` as
 `initializing` while it runs, then `ready`, or `not_ready` if it failed (the
-reason is recorded in the `errors` table).
+reason is recorded in the log).
 
 ## Sign-in
 
@@ -152,7 +150,7 @@ expiry, and audience, which must be voiceapi's MCP URL
 
 `POST <VOICEAPI_PUBLIC_URL>/mcp`, MCP Streamable HTTP with JSON responses. The
 tools are the operations above (`health`, `list_sms`, `read_sms`,
-`delete_sms`, `list_errors`, `modem_log`, `get_config`, `set_config`, `reconnect`,
+`delete_sms`, `list_log`, `get_config`, `set_config`, `reconnect`,
 `check`, `send_sms`); a caller sees only the tools their role may use. Calls go through the
 same dispatch and audit log as the WebSocket API. They are not subject to the
 single-client rule; modem access is serialized either way.
@@ -198,7 +196,7 @@ export VOICEAPI_TOKEN=…   # from the sign-in server's admin
 python3 -m voiceapi read_sms   -d '{"index": 3}'
 python3 -m voiceapi set_config -d '{"at_port": "/dev/ttyUSB5", "pin": "1234"}'
 python3 -m voiceapi reconnect
-python3 -m voiceapi list_errors -d '{"limit": 5}'
+python3 -m voiceapi list_log -d '{"errors_only": true}'
 ```
 
 `-d` takes a JSON object merged into the request. The endpoint defaults to

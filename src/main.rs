@@ -339,16 +339,10 @@ fn process_message(text: &str, peer: &str, ctx: &Ctx, caller: &Caller) -> Value 
         }
         // Pure database read: no modem executor, so it still answers while the
         // modem is not_ready — which is exactly when it is needed.
-        RequestBody::ListErrors { limit } => store
+        RequestBody::ListLog { errors_only, req_rowid, limit } => store
             .lock()
             .unwrap()
-            .recent_errors(limit.min(api::MAX_ERROR_LIMIT))
-            .map(|errors| json!({ "errors": errors }))
-            .map_err(ApiError::storage),
-        RequestBody::ModemLog { limit, req_rowid } => store
-            .lock()
-            .unwrap()
-            .modem_log(limit.min(api::MAX_MODEM_LOG_LIMIT), req_rowid)
+            .log(errors_only, req_rowid, limit.min(api::MAX_LOG_LIMIT))
             .map(|log| json!({ "log": log }))
             .map_err(ApiError::storage),
         RequestBody::GetConfig => config_json(&store.lock().unwrap()),
@@ -417,7 +411,7 @@ where
     let log = ex.take_log();
     drop(guard);
     if let Ok(mut s) = ctx.store.lock() {
-        let _ = s.record_modem_log(&log, rowid);
+        let _ = s.record_line_events(&log, rowid);
     }
     result
 }
@@ -471,7 +465,7 @@ fn config_json(s: &Store) -> Result<Value, ApiError> {
     }))
 }
 
-/// Liveness only: is the modem ready. Diagnostic detail lives in `list_errors`.
+/// Liveness only: is the modem ready. Diagnostic detail lives in `list_log`.
 fn health_value(status: &SharedStatus) -> Value {
     let st = status.lock().unwrap();
     json!({
