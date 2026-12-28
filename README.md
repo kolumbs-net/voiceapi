@@ -68,9 +68,12 @@ single SMS); each part is billed. The number is `+` and 3–15 digits (spaces
 and dashes ignored). There is no count limit: role `admin` is the gate. If a
 later part fails, the error says how many were already sent.
 
-`list_sms` leaves read status alone where the modem allows it
-(`AT+CMGL=4,1`); `read_sms` marks the message read. Timestamps are the service
-centre's, in RFC 3339 with the sender's network offset.
+`list_sms` marks every message on the SIM read, so a new message shows as
+`unread` only the first time; `read_sms` and `delete_sms` look the message up
+the same way, with the same effect. Only a modem that accepts `AT+CMGL=4,1`
+leaves the read status alone when listing; the SIM7600E-H refuses it.
+Timestamps are the service centre's, in RFC 3339 with the sender's network
+offset.
 
 ## Configuration (environment)
 

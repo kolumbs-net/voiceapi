@@ -43,7 +43,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "list_sms",
-        description: "List the SMS messages stored on the SIM: index, status (read/unread), sender, timestamp and text. Multipart messages are joined. Listing does not mark messages read.",
+        description: "List the SMS messages stored on the SIM: index, status (read/unread), sender, timestamp and text. Multipart messages are joined. Listing also marks every message read on the SIM, so a new message shows as unread only the first time.",
         schema: no_args,
         read_only: true,
         destructive: false,
@@ -51,7 +51,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "read_sms",
-        description: "Read one SMS by its index (from list_sms). Marks it read.",
+        description: "Read one SMS by its index (from list_sms). Like list_sms, marks every message read.",
         schema: index_arg,
         read_only: false,
         destructive: false,
